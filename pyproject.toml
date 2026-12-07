@@ -1,0 +1,61 @@
+[project]
+name = "browser-lease"
+dynamic = ["version"]
+description = "One headless Camoufox per host, shared between processes by priority, with an escalation ladder for refused pages."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{name = "Marc Kawecki"}]
+keywords = ["camoufox", "playwright", "browser", "lock", "scraping", "proxy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/marckaw/browser-lease"
+Repository = "https://github.com/marckaw/browser-lease"
+Changelog = "https://github.com/marckaw/browser-lease/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+camoufox = ["camoufox[geoip]"]
+requests = ["requests"]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/browser_lease/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/browser_lease"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "browser: needs Camoufox (and its browser download); not part of the fast set",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# Ruff's default rule set, minus style and judgement rules whose fixes would reformat the code or change behavior.
+# BLE001, S112: the session and the ladder catch broad exceptions on purpose (a failed log line, a closed page or a
+# missing Camoufox internal must never break the caller's page; the ladder never raises).
+ignore = [
+    "I001", "RUF022", "RUF100", "UP031", "UP035", "UP037", "UP041",
+    "ISC004", "FLY002", "FURB136", "PIE807", "C408",
+    "BLE001", "B008", "B023", "S112", "TRY004",
+    "SIM102", "SIM115", "PERF102", "PLR0124", "PLW1510",
+    "RUF007", "RUF012", "RUF046",
+]

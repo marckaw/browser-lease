@@ -1,0 +1,587 @@
+"""One headless Camoufox per host, shared by every client on it in order of priority.
+
+**The host lock.** One browser is open per host at a time (about 1.7 GB while open). Every client runs as the same
+user, so the lock lives in that user's `~/.local/state/browser-lease/` (override: argument `directory`, or env
+`BROWSER_LEASE_DIR`). Kernel `flock` locks only, so a killed holder never leaves a stale lock (the kernel drops a dead
+process's locks; Python's file descriptors are not inherited by the browser process):
+
+- `browser.lock`: held by whoever has the browser open.
+- `priority-<rank>.lock`: the waiting flag of rank 1 and up (ranks run 0 to `MAX_RANK`). A client holds its rank's
+  flag from the moment it asks until it releases the browser, through any yield. A client sees a flag above its own
+  rank and gives way: a holder closes its browser before its next page; a waiting client does not take the browser.
+  Rank 0 raises no flag, since nobody yields to it.
+
+`holder.json` names the current holder (client, pid, priority, since) for people reading the host; nothing trusts it.
+
+**Yield and resume.** `BrowserSession.get` calls `checkpoint()` before each page. When a higher-ranked client is
+waiting, `checkpoint` closes the browser, releases the browser lock (keeping its own flag, so no lower rank slips in),
+waits until every higher rank is done, reopens and returns; the page is then loaded in the new browser, so nothing in
+flight is lost. A waiting client waits at most one page gap plus one page load for a lower-ranked holder. A client
+driving `session.page` itself must call `checkpoint()` before each page.
+
+**The exit check.** With `proxy_url` and `exit_countries`, `get()` reads each page host's own Cloudflare trace
+(`https://<host>/cdn-cgi/trace`: `ip=`, `loc=`) in the browser before the first page of that host in a launch, and
+relaunches (new exits on a rotating proxy) when the country is not allowed, up to `exit_tries` launches, then raises
+`ExitNotAllowed`. On a rotating proxy the exit is per destination host (stable within a browser), so a read of another
+host (cloudflare.com, ipify) says nothing about the page's own exit. A host whose country cannot be read (no trace: a
+non-Cloudflare host; a network error) is `unknown` and its page loads (fail open). A proxied browser also gets
+`locale="en-US"`: Camoufox's `geoip=True` otherwise draws the browser language at random from the exit country's
+speakers, which is why some challenges come in other languages.
+
+Playwright's sync objects belong to the thread that made them: open, use and close a session in one thread.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode, urlsplit
+
+from . import proxy as proxy_lib
+
+log = logging.getLogger("browser_lease")
+
+DIR_ENV = "BROWSER_LEASE_DIR"
+DEFAULT_DIR = Path.home() / ".local" / "state" / "browser-lease"
+CHALLENGE_TITLES = ("just a moment", "attention required")
+CHALLENGE_MARKERS = ("_cf_chl_opt",)   # in every Cloudflare challenge page, whatever its language
+GONE_CODES = (404, 410)
+EXIT_TRACE_PATH = "/cdn-cgi/trace"   # served by every Cloudflare-fronted host, unchallenged
+PROXY_LOCALE = "en-US"
+NAVIGATION_TIMEOUT_MS = 60_000
+# A read while a cleared challenge reloads the page fails ("the page is navigating"); it is tried again this often.
+NAVIGATING_RETRIES = 5
+POLL_S = 0.5
+# Ranks run from 0 (yields to everyone, raises no flag) to MAX_RANK.
+MAX_RANK = 9
+
+
+class BrowserBusy(Exception):
+    """The host's browser was not free within the wait allowed."""
+
+
+class LowMemory(Exception):
+    """The host has less MemAvailable than the session needs."""
+
+
+class ExitNotAllowed(Exception):
+    """Every launch of the session exited outside `exit_countries` for the page's host (`exit_tries` of them). Raised by
+    `get()`. The browser is shut but the session still holds the host lock: the caller closes the session (or calls
+    `get()` again, which launches again)."""
+
+
+def lock_dir() -> Path:
+    return Path(os.environ.get(DIR_ENV) or DEFAULT_DIR)
+
+
+def mem_available_mb(meminfo: str = "/proc/meminfo") -> float | None:
+    """MemAvailable (not MemFree, which counts reclaimable cache as used) in MB, or None when unreadable."""
+    try:
+        for line in Path(meminfo).read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class _Flock:
+    """One open file description of a lock file; `flock` locks on separate opens exclude each other, even in one
+    process."""
+
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        self.held = False
+
+    def try_lock(self, shared: bool = False) -> bool:
+        try:
+            fcntl.flock(self.fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        self.held = True
+        return True
+
+    def unlock(self) -> None:
+        if self.held:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            self.held = False
+
+    def close(self) -> None:
+        self.unlock()
+        os.close(self.fd)
+
+
+class HostLock:
+    """The host-wide browser lock for one client. `client` names it (for `holder.json`); `priority` is its rank, 0 to
+    `MAX_RANK`. A waiting client preempts any holder of a lower rank."""
+
+    def __init__(self, client: str, *, priority: int = 0, directory=None, poll_s: float = POLL_S,
+                 clock=time.monotonic, sleep=time.sleep):
+        self.client = client
+        self.priority = int(priority)
+        if not 0 <= self.priority <= MAX_RANK:
+            raise ValueError(f"priority must be 0 to {MAX_RANK}")
+        self.directory = Path(directory) if directory else lock_dir()
+        self._poll_s, self._clock, self._sleep = poll_s, clock, sleep
+        self._browser = None
+        self._flags = {}   # rank -> _Flock, for every rank this client may raise or must watch
+
+    @property
+    def held(self) -> bool:
+        return self._browser is not None and self._browser.held
+
+    def _open(self) -> None:
+        if self._browser is None:
+            self._browser = _Flock(self.directory / "browser.lock")
+            self._flags = {rank: _Flock(self.directory / f"priority-{rank}.lock")
+                           for rank in range(max(self.priority, 1), MAX_RANK + 1)}
+
+    def _own_flag(self):
+        return self._flags.get(self.priority) if self.priority else None
+
+    def priority_waiting(self) -> bool:
+        """A client of a higher rank wants (or has) the browser. Always False for the top rank."""
+        self._open()
+        for rank, flag in self._flags.items():
+            if rank <= self.priority:
+                continue
+            if flag.try_lock(shared=True):
+                flag.unlock()
+            else:
+                return True
+        return False
+
+    def acquire(self, timeout_s: float | None = None) -> None:
+        """Take the browser, waiting up to `timeout_s` (None: no limit); raises BrowserBusy on timeout. A client
+        that raised its flag keeps it until `release()`, through a timeout only if it held it before."""
+        self._open()
+        if self.held:
+            return
+        deadline = None if timeout_s is None else self._clock() + timeout_s
+        flag = self._own_flag()
+        raised_here = flag is not None and not flag.held
+        if raised_here:
+            self._wait(lambda: flag.try_lock(), deadline)
+
+        def take() -> bool:
+            if self.priority_waiting() or not self._browser.try_lock():
+                return False
+            if self.priority_waiting():   # a higher rank asked while we were taking it: let it go first
+                self._browser.unlock()
+                return False
+            return True
+        try:
+            self._wait(take, deadline)
+        except BaseException:
+            if raised_here:
+                flag.unlock()
+            raise
+        self._write_holder()
+
+    def _wait(self, attempt, deadline) -> None:
+        while not attempt():
+            if deadline is not None and self._clock() >= deadline:
+                holder = read_holder(self.directory)
+                raise BrowserBusy(f"browser busy ({holder.get('client') if holder else 'unknown holder'})")
+            self._sleep(self._poll_s)
+
+    def _write_holder(self) -> None:
+        try:
+            record = {"client": self.client, "pid": os.getpid(), "priority": self.priority,
+                      "since": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+            (self.directory / "holder.json").write_text(json.dumps(record) + "\n")
+        except OSError as exc:
+            log.warning("holder.json not written: %s", exc)
+
+    def release(self, keep_flag: bool = False) -> None:
+        """Give up the browser; `keep_flag` (a yield) keeps this client's place ahead of lower ranks."""
+        if self._browser is None:
+            return
+        if self._browser.held:
+            try:
+                (self.directory / "holder.json").write_text("")
+            except OSError:
+                pass
+        self._browser.unlock()
+        flag = self._own_flag()
+        if flag is not None and not keep_flag:
+            flag.unlock()
+
+    def close(self) -> None:
+        if self._browser is not None:
+            self.release()
+            self._browser.close()
+            for flag in self._flags.values():
+                flag.close()
+            self._browser, self._flags = None, {}
+
+
+def read_holder(directory=None) -> dict | None:
+    """Who holds the browser now, or None when it is free. Takes nothing."""
+    directory = Path(directory) if directory else lock_dir()
+    probe = _Flock(directory / "browser.lock")
+    try:
+        if probe.try_lock(shared=True):
+            return None
+        try:
+            record = json.loads((directory / "holder.json").read_text() or "null")
+        except (OSError, ValueError):
+            record = None
+        return record if isinstance(record, dict) else {}
+    finally:
+        probe.close()
+
+
+def _forget_exit_ip() -> None:
+    """Camoufox 0.5.9 caches the exit IP per process, keyed by the proxy URL (`camoufox.ip.public_ip`), so on a
+    rotating proxy every relaunch would reuse the first exit's time zone and locale. An internal: skipped
+    when a later version drops it."""
+    try:
+        from camoufox import ip
+        clear = getattr(ip.public_ip, "cache_clear", None)
+        if clear is not None:
+            clear()
+    except Exception as exc:
+        log.debug("exit IP cache not cleared: %s", exc)
+
+
+def _documents_only(route) -> None:
+    """Playwright route handler: let documents through, abort every other request."""
+    if route.request.resource_type == "document":
+        route.continue_()
+    else:
+        route.abort()
+
+
+def country_of(ip: str) -> str | None:
+    """The ISO country of `ip` from Camoufox's local GeoIP database (offline, no proxy bytes), or None."""
+    try:
+        from camoufox.geolocation import get_geolocation
+        return get_geolocation(ip).locale.region or None
+    except Exception as exc:
+        log.debug("country of %s not read: %s", ip, exc)
+        return None
+
+
+def launch_camoufox(options: dict):
+    """Start Camoufox with `options`; returns (close, page). Closes the browser itself when the page cannot be made:
+    a sync Playwright left running poisons its thread (every later launch fails until the process restarts)."""
+    from camoufox.sync_api import Camoufox
+    _forget_exit_ip()
+    manager = Camoufox(**options)
+    target = manager.__enter__()
+    try:
+        if options.get("persistent_context"):
+            page = target.pages[0] if target.pages else target.new_page()
+        else:
+            page = target.new_page()
+    except BaseException:
+        try:
+            manager.__exit__(None, None, None)
+        except Exception as exc:
+            log.warning("browser close after a failed start: %s", proxy_lib.mask(f"{type(exc).__name__}: {exc}"))
+        raise
+    return (lambda: manager.__exit__(None, None, None)), page
+
+
+class BrowserSession:
+    """A headless Camoufox under the host lock. Use as a context manager, or `open()` then `close()`.
+
+    - `client`: who asks (a name for `holder.json` and the log). `priority`: its rank, 0 to `MAX_RANK`.
+    - `proxy_url`: optional full proxy URL; the browser then also gets `geoip=True` (locale and time zone of the exit).
+      `restart()` opens a new browser (a new exit IP for a rotating proxy) without giving up the lock.
+    - `user_data_dir`: a persistent profile (keeps cookies such as `cf_clearance` between runs); None for a fresh one.
+    - `wait_timeout_s`: how long `open()` waits for the lock (None: no limit). `resume_timeout_s`: the same after a
+      yield (default no limit: the holder waits for the higher ranks and resumes).
+    - `min_mem_mb`: refuse to launch (LowMemory) below this MemAvailable; checked after the lock is held.
+    - `count_bytes`: add up every response's headers and body (Playwright `request.sizes()`) into `self.bytes`; the
+      network cost of a proxied page, for `proxy.UsageTally`.
+    - `on_yield(session)`: called after the browser is given up to a higher rank, before waiting.
+    - `exit_countries`: ISO codes the proxy exit may be in, e.g. `("US",)`; None: no check.
+      Used with `proxy_url` only. Before the first page of a host in each launch, `get()` reads that host's
+      `/cdn-cgi/trace` (~1 KB; fallback when the trace gives an IP but no country: Camoufox's offline GeoIP); a country
+      outside the list shuts the browser and relaunches, up to `exit_tries` launches, then `ExitNotAllowed`. An
+      unreadable country passes and counts as unknown. `exit_ip` and `exit_country` hold the last host's reading (None
+      before the first `get` of a launch); the reads' bytes are in `bytes` when `count_bytes` is set.
+    """
+
+    def __init__(self, client: str, *, priority: int = 0, proxy_url: str | None = None, user_data_dir=None,
+                 launch_options: dict | None = None, challenge_wait_s: int = 30, challenge_retries: int = 1,
+                 settle_s: float = 0, wait_timeout_s: float | None = None, resume_timeout_s: float | None = None,
+                 min_mem_mb: int | None = None, count_bytes: bool = False, on_yield=None, lock: HostLock | None = None,
+                 launcher=None, meminfo: str = "/proc/meminfo", exit_countries: tuple[str, ...] | None = None,
+                 exit_tries: int = 3):
+        self.client = client
+        self.proxy_url = proxy_url
+        self.user_data_dir = Path(user_data_dir) if user_data_dir else None
+        self.launch_options = dict(launch_options or {})
+        self.challenge_wait_s, self.challenge_retries = int(challenge_wait_s), int(challenge_retries)
+        self.settle_s = float(settle_s)
+        self.wait_timeout_s, self.resume_timeout_s = wait_timeout_s, resume_timeout_s
+        self.min_mem_mb, self.count_bytes, self.on_yield = min_mem_mb, bool(count_bytes), on_yield
+        self.lock = lock or HostLock(client, priority=priority)
+        self.priority = self.lock.priority
+        self._launcher, self._meminfo = launcher or launch_camoufox, meminfo
+        self.exit_countries = tuple(c.upper() for c in exit_countries) if exit_countries else None
+        self.exit_tries = max(1, int(exit_tries))
+        self.exit_ip = self.exit_country = None
+        self._exits = {}   # host -> (ip, country) read in this launch
+        self.exit_checks = self.exit_rejected = self.exit_unknown = 0
+        self._close_browser = None
+        self.page = None
+        self._document_status = None
+        self.pages = self.challenged = self.errors = self.yields = self.launches = self.bytes = 0
+        self._closed = False
+
+    # --- life cycle ---
+
+    def options(self) -> dict:
+        """Camoufox options: headless, humanize, a Windows fingerprint, then the profile and the proxy."""
+        options = {"headless": True, "humanize": True, "os": "windows"}
+        if self.user_data_dir is not None:
+            options.update(persistent_context=True, user_data_dir=str(self.user_data_dir))
+        if self.proxy_url:
+            options.update(proxy=proxy_lib.playwright_proxy(self.proxy_url), geoip=True, locale=PROXY_LOCALE)
+        options.update(self.launch_options)
+        return options
+
+    def open(self) -> BrowserSession:
+        """Take the host lock (waiting up to `wait_timeout_s`) and launch. On any failure the lock is released."""
+        if self._closed:
+            raise RuntimeError("session closed")
+        if self.page is None:
+            self.lock.acquire(self.wait_timeout_s)
+            try:
+                self._launch()
+            except BaseException:
+                self.lock.release()
+                raise
+        return self
+
+    def _launch(self) -> None:
+        if self.min_mem_mb:
+            free = mem_available_mb(self._meminfo)
+            if free is not None and free < self.min_mem_mb:
+                raise LowMemory(f"low memory: {free:.0f} MB available, {self.min_mem_mb} MB needed")
+        if self.user_data_dir is not None:
+            self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        self._start()
+
+    def _start(self) -> None:
+        self._close_browser, self.page = self._launcher(self.options())
+        self.launches += 1
+        self._exits, self.exit_ip, self.exit_country = {}, None, None   # a new launch has new exits
+        self.page.on("response", self._note_document)
+        if self.count_bytes:
+            self.page.on("requestfinished", self._count)
+
+    def _read_exit(self, origin: str) -> tuple[str | None, str | None]:
+        """(ip, country) of this browser's exit to `origin`, from that host's own trace; each None when unreadable.
+        Loads with `page.goto` directly: `get` would call `checkpoint` and recurse."""
+        page = self.page
+        try:
+            # A host without a trace answers a full 404 page (481 KB with its subresources, measured on
+            # one such host); only the trace document itself is allowed through.
+            page.route("**/*", _documents_only)
+            try:
+                reply = page.goto(origin + EXIT_TRACE_PATH, wait_until="domcontentloaded",
+                                  timeout=NAVIGATION_TIMEOUT_MS)
+                if reply is not None and reply.status != 200:
+                    return None, None
+                text = self._settled(lambda: page.inner_text("body"))
+            finally:
+                page.unroute("**/*", _documents_only)
+            fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        except Exception as exc:
+            log.debug("exit trace of %s not read: %s", origin, self.mask(f"{type(exc).__name__}: {exc}"))
+            return None, None
+        ip, country = fields.get("ip") or None, (fields.get("loc") or "").strip().upper() or None
+        if ip and not country:
+            country = country_of(ip)
+        return ip, country
+
+    def _gate(self, url: str) -> None:
+        """Gate a page on its host's exit country. Runs in `get()` before the page, once per host per
+        launch. Raises ExitNotAllowed, browser shut, after `exit_tries` launches outside `exit_countries`."""
+        if not (self.exit_countries and self.proxy_url):
+            return
+        parts = urlsplit(url)
+        host = parts.hostname
+        if not host or parts.scheme not in ("http", "https"):
+            return
+        origin = f"https://{parts.netloc.rpartition('@')[2]}"
+        for attempt in range(1, self.exit_tries + 1):
+            if self.page is None:
+                self._start()
+            if host in self._exits:
+                self.exit_ip, self.exit_country = self._exits[host]
+                return
+            self.exit_ip, self.exit_country = reading = self._read_exit(origin)
+            self._exits[host] = reading
+            self.exit_checks += 1
+            if self.exit_country is None:
+                self.exit_unknown += 1
+                log.info("exit to %s: country unknown (ip %s), proceeding", host, self.exit_ip or "?")
+                return
+            if self.exit_country in self.exit_countries:
+                return
+            self.exit_rejected += 1
+            log.info("exit %s %s rejected for %s (try %d of %d)", self.exit_ip or "?", self.exit_country, host, attempt,
+                     self.exit_tries)
+            self._shut()
+        raise ExitNotAllowed(f"{self.exit_tries} launches exited outside {', '.join(self.exit_countries)} for {host}")
+
+    def _note_document(self, response) -> None:
+        """The status of the main frame's latest document: after a challenge clears, the page's own, not the 403 the
+        challenge was served with (otherwise a cleared page reads as 403)."""
+        try:
+            if response.request.is_navigation_request() and response.frame == self.page.main_frame:
+                self._document_status = response.status
+        except Exception as exc:   # a response whose frame is gone must not break the page
+            log.debug("document status not read: %s", exc)
+
+    def _count(self, request) -> None:
+        try:
+            sizes = request.sizes()
+            self.bytes += int(sizes.get("responseBodySize", 0)) + int(sizes.get("responseHeadersSize", 0))
+        except Exception as exc:   # a request whose sizes are gone (page navigated) must not break the page
+            log.debug("request size not read: %s", exc)
+
+    def _shut(self) -> None:
+        close, self._close_browser, self.page = self._close_browser, None, None
+        if close is not None:
+            try:
+                close()
+            except Exception as exc:
+                log.warning("browser close failed: %s", self.mask(f"{type(exc).__name__}: {exc}"))
+
+    def restart(self) -> None:
+        """Close the browser and open a new one, keeping the lock (a new exit IP on a rotating proxy). Unlike `open()`
+        and `checkpoint()`, it does not release the lock when the launch fails: the caller closes the session."""
+        self._shut()
+        self._launch()
+
+    def checkpoint(self) -> bool:
+        """Call before each page. When a higher-ranked client is waiting: close the browser, release the browser lock
+        (keeping this client's own flag), wait for the higher ranks to finish, take the lock and reopen. True when it
+        yielded."""
+        if self.page is None:
+            self.open()
+            return False
+        if not self.lock.priority_waiting():
+            return False
+        log.info("%s yields the browser to a higher-priority client", self.client)
+        self._shut()
+        self.lock.release(keep_flag=True)
+        self.yields += 1
+        if self.on_yield is not None:
+            try:
+                self.on_yield(self)
+            except Exception as exc:
+                log.warning("on_yield failed: %s", exc)
+        self.lock.acquire(self.resume_timeout_s)
+        try:
+            self._launch()
+        except BaseException:
+            self.lock.release()
+            raise
+        log.info("%s resumed the browser", self.client)
+        return True
+
+    def close(self) -> None:
+        """Close the browser and release the lock. Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._shut()
+        finally:
+            self.lock.close()
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def mask(self, text) -> str:
+        return proxy_lib.mask(text, [self.proxy_url] if self.proxy_url else None)
+
+    # --- pages ---
+
+    def _settled(self, read):
+        """`read()`, tried again after the load while the page is navigating: a cleared challenge reloads the page,
+        and a read in between fails (seen on a real page: 3 tries of 3)."""
+        for attempt in range(NAVIGATING_RETRIES + 1):
+            try:
+                return read()
+            except Exception as exc:
+                if "navigat" not in str(exc).lower() or attempt == NAVIGATING_RETRIES:
+                    raise
+                try:
+                    self.page.wait_for_load_state("domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+                except Exception as wait_exc:   # the next read decides
+                    log.debug("load state not reached: %s", wait_exc)
+                self.page.wait_for_timeout(500)
+
+    def is_challenged(self) -> bool:
+        """The page is a Cloudflare challenge: by title, or by the challenge script whatever the language."""
+        title = (self._settled(self.page.title) or "").strip().lower()
+        if title.startswith(CHALLENGE_TITLES):
+            return True
+        html = self._settled(self.page.content)
+        return any(marker in html for marker in CHALLENGE_MARKERS)
+
+    def _wait_out_challenge(self) -> bool:
+        """True when the page is still a challenge after the wait. The challenge solves itself in the browser."""
+        waited = 0
+        while self.is_challenged():
+            if waited >= self.challenge_wait_s:
+                return True
+            self.page.wait_for_timeout(1000)
+            waited += 1
+        return False
+
+    def get(self, url: str, params=None, **_):
+        """Load a page after `checkpoint()`. Returns a `requests`-like object (`status_code`, `text`, `content`,
+        `headers`, `url`) plus `challenged` and `site_status`: status 403 while still challenged after the wait and
+        the reloads, 404 or 410 as the site answered, else 200 (redirects the browser followed are not exposed).
+        `site_status` is the main frame's latest document status: a cleared challenge's page, not its 403.
+        With `exit_countries` set, may raise `ExitNotAllowed` (no page loaded; the session holds the lock, no browser)."""
+        if params:
+            url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
+        self.checkpoint()
+        self._gate(url)
+        self.pages += 1
+        self._document_status = None
+        try:
+            reply = self.page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+            blocked = self._wait_out_challenge()
+            for _attempt in range(self.challenge_retries if blocked else 0):
+                self.page.reload(wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+                blocked = self._wait_out_challenge()
+                if not blocked:
+                    break
+            if self.settle_s and not blocked:
+                self.page.wait_for_timeout(int(self.settle_s * 1000))
+            html = self._settled(self.page.content)
+            final_url = self.page.url
+        except Exception:
+            self.errors += 1
+            raise
+        site_status = self._document_status if self._document_status is not None else (
+            reply.status if reply is not None else None)
+        status = 403 if blocked else (site_status if site_status in GONE_CODES else 200)
+        self.challenged += blocked
+        return SimpleNamespace(status_code=status, text=html, content=html.encode(), headers={}, url=final_url,
+                               challenged=blocked, site_status=site_status)
+
+    def counts(self) -> dict:
+        return {"pages": self.pages, "challenged": self.challenged, "errors": self.errors, "yields": self.yields,
+                "launches": self.launches, "bytes": self.bytes, "exit_checks": self.exit_checks,
+                "exit_rejected": self.exit_rejected, "exit_unknown": self.exit_unknown}
