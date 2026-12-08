@@ -1,4 +1,5 @@
-"""One headless Camoufox per host, shared by priority, with an escalation ladder for refused pages."""
+"""One headless browser per host (Camoufox or invisible-playwright), shared by priority, with an escalation ladder for
+refused pages."""
 from . import proxy
 from .ladder import (
     HOME,
@@ -17,6 +18,7 @@ from .ladder import (
 )
 from .proxy import UsageTally
 from .session import (
+    ENGINES,
     MAX_RANK,
     BrowserBusy,
     BrowserSession,
@@ -24,13 +26,15 @@ from .session import (
     HostLock,
     LowMemory,
     launch_camoufox,
+    launch_invisible,
     mem_available_mb,
     read_holder,
 )
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
 __all__ = [
+    "ENGINES",
     "HOME",
     "MAX_RANK",
     "OUTCOMES",
@@ -52,6 +56,7 @@ __all__ = [
     "Try",
     "UsageTally",
     "launch_camoufox",
+    "launch_invisible",
     "mem_available_mb",
     "proxy",
     "read_holder",

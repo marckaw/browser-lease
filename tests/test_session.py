@@ -35,11 +35,16 @@ class FakePage:
     """A page whose challenged loads answer 403 and whose load after a cleared challenge answers 200 (Cloudflare
     reloads the page once its challenge solves). `navigating`: how many reads fail as a navigation in progress."""
 
-    def __init__(self, log, statuses=None, challenge=None, navigating=0, exit=None):
+    def __init__(self, log, statuses=None, challenge=None, navigating=0, exit=None, blank=None, blank_status=None,
+                 plain=None, challenge_page=None):
+        self.challenge_page = challenge_page or ("Ci siamo quasi...", "<script>window._cf_chl_opt={}</script>", "")
         self.log, self.statuses, self.challenge, self.navigating = log, statuses or {}, challenge or {}, navigating
+        self.blank = blank or {}   # url -> waits (timeouts) before its page appears; until then an empty document
+        self.blank_status = blank_status or {}   # url -> the blank document's own status (default: the page's)
+        self.plain = plain or {}   # url -> text of a titleless text page (`text/plain`, an IP echo)
         self.exit = exit   # host -> its trace text, or (status, text); a host not listed fails to load
         self.body = ""
-        self.url, self._html, self._title, self.handlers = "about:blank", "", "", {}
+        self.url, self._html, self._title, self._text, self.handlers = "about:blank", "", "", "", {}
         self.main_frame = object()
         self.was_challenged = False
 
@@ -57,7 +62,8 @@ class FakePage:
             return FakeReply(status)
         self.was_challenged = False
         self._render()
-        status = 403 if self.was_challenged else self.statuses.get(url, 200)
+        status = 403 if self.was_challenged else (
+            self.blank_status.get(url, self.statuses.get(url, 200)) if self.blank.get(url) else self.statuses.get(url, 200))
         self._emit(status)
         return FakeReply(status)
 
@@ -70,16 +76,24 @@ class FakePage:
         self._render()
 
     def _render(self):
+        if self.blank.get(self.url):
+            self._title, self._html = "", "<html><head><script>var x = 1;</script></head><body>\n </body></html>"
+            self._text = "\n "
+            return
+        if self.url in self.plain:
+            self._title, self._text = "", self.plain[self.url]
+            self._html = f"<html><head></head><body><pre>{self._text}</pre></body></html>"
+            return
         left = self.challenge.get(self.url, 0)
         if left:
             self.challenge[self.url] = left - 1
-            self._title, self._html = "Ci siamo quasi...", "<script>window._cf_chl_opt={}</script>"
+            self._title, self._html, self._text = self.challenge_page
             self.was_challenged = True
         else:
             if self.was_challenged and self._title != "Page":
                 self._emit(self.statuses.get(self.url, 200))   # the reload after the challenge cleared
                 self._emit(403, frame=object())                # an iframe's refusal is not the page's
-            self._title, self._html = "Page", f"<p>{self.url}</p>"
+            self._title, self._html, self._text = "Page", f"<p>{self.url}</p>", self.url
 
     def _read(self, value):
         if self.navigating:
@@ -96,6 +110,10 @@ class FakePage:
     def content(self):
         return self._read(self._html)
 
+    def evaluate(self, script):
+        assert script == sb.BODY_TEXT_JS, script
+        return self._read(self._text)
+
     def route(self, pattern, handler):
         self.routes = getattr(self, "routes", []) + [(pattern, handler)]
         self.log.append(("route", pattern))
@@ -108,6 +126,12 @@ class FakePage:
         self.log.append(("load_state", self.url))
 
     def wait_for_timeout(self, _ms):
+        if self.blank.get(self.url):
+            self.blank[self.url] -= 1
+            self.log.append(("wait", self.url))
+            if not self.blank[self.url] and not self.challenge.get(self.url):
+                self._emit(self.statuses.get(self.url, 200))   # the page's own document arrives
+            return self._render()
         self._render() if self.challenge.get(self.url) is not None else None
 
     def on(self, event, handler):
@@ -282,7 +306,7 @@ class SessionTests(unittest.TestCase):
         self.dir = Path(self.temp.name)
 
     def session(self, app, log, **kwargs):
-        page_args = {k: kwargs.pop(k) for k in ("statuses", "challenge", "navigating", "exits") if k in kwargs}
+        page_args = {k: kwargs.pop(k) for k in ("statuses", "challenge", "navigating", "exits", "blank", "blank_status", "plain") if k in kwargs}
         lock = sb.HostLock(app, priority=RANKS.get(app, 0), directory=self.dir, poll_s=FAST)
         session = sb.BrowserSession(app, lock=lock, launcher=fake_launcher(log, **page_args), **kwargs)
         self.addCleanup(session.close)
@@ -356,6 +380,15 @@ class SessionTests(unittest.TestCase):
             session.open()
         self.assertIsNone(sb.read_holder(self.dir))
 
+    def test_unreadable_memory_refuses_when_a_minimum_is_set(self):
+        session = self.session("mid", [], min_mem_mb=1500, meminfo=str(self.dir / "no-such-meminfo"))
+        with self.assertRaisesRegex(sb.LowMemory, "unreadable"):
+            session.open()
+        self.assertIsNone(sb.read_holder(self.dir))
+        launched = self.session("mid", [], meminfo=str(self.dir / "no-such-meminfo"))  # no minimum: no check
+        launched.open()
+        launched.close()
+
     def test_challenge_by_marker_waits_reloads_and_reports_403(self):
         log = []
         session = self.session("high", log, challenge={"https://a/": 100}, challenge_wait_s=2, challenge_retries=1)
@@ -393,6 +426,67 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.get("https://a/").status_code, 410)
         reply = session.get("https://b/")
         self.assertEqual((reply.status_code, reply.site_status), (200, 500))
+
+    def test_blank_document_that_loads_on_a_re_read_is_the_page(self):
+        log = []
+        session = self.session("mid", log, blank={"https://a/": 2})
+        reply = session.get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank, reply.text), (200, False, "<p>https://a/</p>"))
+        self.assertEqual([e for e in log if e[0] == "wait"], [("wait", "https://a/")] * 2)
+        self.assertEqual(session.counts()["blank"], 0)
+
+    def test_blank_document_that_stays_blank_is_not_a_pass(self):
+        log = []
+        session = self.session("mid", log, blank={"https://a/": 99})
+        reply = session.get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank, reply.challenged), (sb.BLANK_STATUS, True, False))
+        self.assertEqual(reply.site_status, 200)
+        self.assertEqual(len([e for e in log if e[0] == "wait"]), sb.BLANK_RETRIES)   # waited, then gave up
+        self.assertEqual(session.counts()["blank"], 1)
+        self.assertEqual(session.get("https://b/").status_code, 200)   # the next page is read afresh
+
+    def test_blank_check_off(self):
+        log = []
+        reply = self.session("mid", log, blank={"https://a/": 99}, blank_check=False).get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank), (200, False))
+        self.assertEqual([e for e in log if e[0] == "wait"], [])
+
+    def test_titleless_text_page_is_not_blank(self):
+        log = []
+        reply = self.session("mid", log, plain={"https://a/": '{"ip": "192.0.2.1"}'}).get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank), (200, False))
+        self.assertIn("192.0.2.1", reply.text)
+        self.assertEqual([e for e in log if e[0] in ("wait", "load_state")], [])
+
+    def test_blank_gone_page_stays_gone(self):
+        reply = self.session("mid", [], statuses={"https://a/": 404}, blank={"https://a/": 99}).get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank), (404, False))
+
+    def test_blank_document_that_turns_into_a_challenge_is_waited_out(self):
+        log = []
+        session = self.session("mid", log, blank={"https://a/": 1}, challenge={"https://a/": 2})
+        reply = session.get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank, reply.challenged, reply.text), (200, False, False,
+                                                                                        "<p>https://a/</p>"))
+
+    def test_blank_document_that_turns_into_a_challenge_that_stays_is_403(self):
+        log = []
+        session = self.session("mid", log, blank={"https://a/": 1}, challenge={"https://a/": 99}, challenge_wait_s=2)
+        reply = session.get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank, reply.challenged), (403, False, True))
+        self.assertEqual(session.counts()["challenged"], 1)
+
+    def test_blank_document_re_read_takes_the_later_document_status(self):
+        session = self.session("mid", [], statuses={"https://a/": 404}, blank={"https://a/": 1},
+                               blank_status={"https://a/": 200})
+        reply = session.get("https://a/")
+        self.assertEqual((reply.status_code, reply.site_status, reply.blank, reply.challenged), (404, 404, False, False))
+
+    def test_blank_retries_zero_reports_at_once(self):
+        log = []
+        reply = self.session("mid", log, blank={"https://a/": 99}, blank_retries=0).get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank), (sb.BLANK_STATUS, True))
+        self.assertEqual([e for e in log if e[0] == "wait"], [])
 
     def test_restart_keeps_the_lock_and_relaunches(self):
         log = []

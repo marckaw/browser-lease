@@ -1,4 +1,4 @@
-"""One headless Camoufox per host, shared by every client on it in order of priority.
+"""One headless browser per host (Camoufox or invisible-playwright), shared by every client on it in order of priority.
 
 **The host lock.** One browser is open per host at a time (about 1.7 GB while open). Every client runs as the same
 user, so the lock lives in that user's `~/.local/state/browser-lease/` (override: argument `directory`, or env
@@ -11,7 +11,7 @@ process's locks; Python's file descriptors are not inherited by the browser proc
   rank and gives way: a holder closes its browser before its next page; a waiting client does not take the browser.
   Rank 0 raises no flag, since nobody yields to it.
 
-`holder.json` names the current holder (client, pid, priority, since) for people reading the host; nothing trusts it.
+`holder.json` names the current holder (client, pid, priority, engine, since) for people reading the host; nothing trusts it.
 
 **Yield and resume.** `BrowserSession.get` calls `checkpoint()` before each page. When a higher-ranked client is
 waiting, `checkpoint` closes the browser, releases the browser lock (keeping its own flag, so no lower rank slips in),
@@ -28,6 +28,9 @@ non-Cloudflare host; a network error) is `unknown` and its page loads (fail open
 `locale="en-US"`: Camoufox's `geoip=True` otherwise draws the browser language at random from the exit country's
 speakers, which is why some challenges come in other languages.
 
+**Engines.** `engine="camoufox"` (default) or `engine="invisible"` (invisible-playwright, `pip install
+browser-lease[invisible]`). The invisible engine needs a sticky proxy exit (or none) and gives no request sizes.
+
 Playwright's sync objects belong to the thread that made them: open, use and close a session in one thread.
 """
 from __future__ import annotations
@@ -36,6 +39,8 @@ import fcntl
 import json
 import logging
 import os
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,14 +52,26 @@ log = logging.getLogger("browser_lease")
 
 DIR_ENV = "BROWSER_LEASE_DIR"
 DEFAULT_DIR = Path.home() / ".local" / "state" / "browser-lease"
-CHALLENGE_TITLES = ("just a moment", "attention required")
-CHALLENGE_MARKERS = ("_cf_chl_opt",)   # in every Cloudflare challenge page, whatever its language
+ENGINES = ("camoufox", "invisible")
+CHALLENGE_TITLES = ("just a moment", "attention required", "ddos-guard")   # Cloudflare; DDoS-Guard (any case)
+# Challenge scripts, whatever the page's language: Cloudflare's; DDoS-Guard's (its interstitial loads them from this path,
+# a cleared page does not: live capture, Base #17 "2.1 live checks")
+CHALLENGE_MARKERS = ("_cf_chl_opt", "/.well-known/ddos-guard/js-challenge/")
+# A DDoS-Guard page that asks for a manual check; it never clears by itself, so the wait is skipped (lower case).
+MANUAL_CHECK_MARKERS = ("could not verify your browser automatically",)
 GONE_CODES = (404, 410)
 EXIT_TRACE_PATH = "/cdn-cgi/trace"   # served by every Cloudflare-fronted host, unchallenged
 PROXY_LOCALE = "en-US"
 NAVIGATION_TIMEOUT_MS = 60_000
 # A read while a cleared challenge reloads the page fails ("the page is navigating"); it is tried again this often.
 NAVIGATING_RETRIES = 5
+# A document with no title and no visible text is a read before the page loaded, not the page (seen: 150 and 187
+# characters of HTML). `get()` waits and reads it again this many times (`BLANK_WAIT_MS` apart), then reports `blank`.
+BLANK_RETRIES = 3
+BLANK_WAIT_MS = 1000
+BLANK_STATUS = 502   # `status_code` of a blank document: never a 200 a client could store as a pass
+# The body's visible text. Not `inner_text("body")`: that waits for a body a document may never get.
+BODY_TEXT_JS = "() => document.body ? document.body.innerText : ''"
 POLL_S = 0.5
 # Ranks run from 0 (yields to everyone, raises no flag) to MAX_RANK.
 MAX_RANK = 9
@@ -121,8 +138,9 @@ class HostLock:
     `MAX_RANK`. A waiting client preempts any holder of a lower rank."""
 
     def __init__(self, client: str, *, priority: int = 0, directory=None, poll_s: float = POLL_S,
-                 clock=time.monotonic, sleep=time.sleep):
+                 clock=time.monotonic, sleep=time.sleep, engine: str = "camoufox"):
         self.client = client
+        self.engine = engine   # named in holder.json; a BrowserSession sets it to its own
         self.priority = int(priority)
         if not 0 <= self.priority <= MAX_RANK:
             raise ValueError(f"priority must be 0 to {MAX_RANK}")
@@ -193,7 +211,7 @@ class HostLock:
     def _write_holder(self) -> None:
         try:
             record = {"client": self.client, "pid": os.getpid(), "priority": self.priority,
-                      "since": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                      "engine": self.engine, "since": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
             (self.directory / "holder.json").write_text(json.dumps(record) + "\n")
         except OSError as exc:
             log.warning("holder.json not written: %s", exc)
@@ -268,6 +286,49 @@ def country_of(ip: str) -> str | None:
         return None
 
 
+def launch_invisible(options: dict):
+    """Start invisible-playwright with `options`; returns (close, page), same contract as `launch_camoufox`. Always runs
+    on a profile directory (a temporary one, removed on close, when `profile_dir` is not set), so the launch returns a
+    `BrowserContext` on one code path. Its engine pings a launch counter on GitHub at every launch; no pref stops it
+    (Base #17 "2.1 live checks")."""
+    try:
+        from invisible_playwright.sync_api import InvisiblePlaywright
+    except ImportError as exc:
+        raise RuntimeError("engine 'invisible' needs: pip install browser-lease[invisible]") from exc
+    options = dict(options)
+    temp = None
+    if not options.get("profile_dir"):
+        temp = tempfile.mkdtemp(prefix="browser-lease-invisible-")
+        options["profile_dir"] = temp
+
+    def cleanup() -> None:
+        if temp is not None:
+            shutil.rmtree(temp, ignore_errors=True)
+    manager = None
+    try:
+        Path(options["profile_dir"]).mkdir(parents=True, exist_ok=True)
+        manager = InvisiblePlaywright(**options)
+        context = manager.__enter__()
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+        except BaseException:
+            try:
+                manager.__exit__(None, None, None)
+            except Exception as exc:
+                log.warning("browser close after a failed start: %s", proxy_lib.mask(f"{type(exc).__name__}: {exc}"))
+            raise
+    except BaseException:
+        cleanup()
+        raise
+
+    def close() -> None:
+        try:
+            manager.__exit__(None, None, None)
+        finally:
+            cleanup()
+    return close, page
+
+
 def launch_camoufox(options: dict):
     """Start Camoufox with `options`; returns (close, page). Closes the browser itself when the page cannot be made:
     a sync Playwright left running poisons its thread (every later launch fails until the process restarts)."""
@@ -290,8 +351,10 @@ def launch_camoufox(options: dict):
 
 
 class BrowserSession:
-    """A headless Camoufox under the host lock. Use as a context manager, or `open()` then `close()`.
+    """A headless browser (Camoufox or invisible-playwright) under the host lock. Use as a context manager, or `open()` then `close()`.
 
+    - `engine`: `"camoufox"` (default) or `"invisible"` (invisible-playwright; needs a sticky proxy exit; no request
+      sizes, so `bytes` stays 0). Anything else raises ValueError. `launcher` overrides the engine's launcher.
     - `client`: who asks (a name for `holder.json` and the log). `priority`: its rank, 0 to `MAX_RANK`.
     - `proxy_url`: optional full proxy URL; the browser then also gets `geoip=True` (locale and time zone of the exit).
       `restart()` opens a new browser (a new exit IP for a rotating proxy) without giving up the lock.
@@ -301,6 +364,9 @@ class BrowserSession:
     - `min_mem_mb`: refuse to launch (LowMemory) below this MemAvailable; checked after the lock is held.
     - `count_bytes`: add up every response's headers and body (Playwright `request.sizes()`) into `self.bytes`; the
       network cost of a proxied page, for `proxy.UsageTally`.
+    - `blank_check`, `blank_retries`: a page with no title and no visible body text (`blank_check=False` turns the
+      check off) is read again up to `blank_retries` times, a second apart, after the page's load; if it is
+      still blank, `get()` reports `blank=True` with `status_code` 502 (see `get`). Not applied to a 404 or 410.
     - `on_yield(session)`: called after the browser is given up to a higher rank, before waiting.
     - `exit_countries`: ISO codes the proxy exit may be in, e.g. `("US",)`; None: no check.
       Used with `proxy_url` only. Before the first page of a host in each launch, `get()` reads that host's
@@ -315,7 +381,11 @@ class BrowserSession:
                  settle_s: float = 0, wait_timeout_s: float | None = None, resume_timeout_s: float | None = None,
                  min_mem_mb: int | None = None, count_bytes: bool = False, on_yield=None, lock: HostLock | None = None,
                  launcher=None, meminfo: str = "/proc/meminfo", exit_countries: tuple[str, ...] | None = None,
-                 exit_tries: int = 3):
+                 exit_tries: int = 3, blank_check: bool = True, blank_retries: int = BLANK_RETRIES,
+                 engine: str = "camoufox"):
+        if engine not in ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(ENGINES)}")
+        self.engine = engine
         self.client = client
         self.proxy_url = proxy_url
         self.user_data_dir = Path(user_data_dir) if user_data_dir else None
@@ -325,23 +395,37 @@ class BrowserSession:
         self.wait_timeout_s, self.resume_timeout_s = wait_timeout_s, resume_timeout_s
         self.min_mem_mb, self.count_bytes, self.on_yield = min_mem_mb, bool(count_bytes), on_yield
         self.lock = lock or HostLock(client, priority=priority)
+        self.lock.engine = engine
         self.priority = self.lock.priority
-        self._launcher, self._meminfo = launcher or launch_camoufox, meminfo
+        self._launcher = launcher or (launch_invisible if engine == "invisible" else launch_camoufox)
+        self._meminfo = meminfo
+        self._bytes_warned = False
         self.exit_countries = tuple(c.upper() for c in exit_countries) if exit_countries else None
         self.exit_tries = max(1, int(exit_tries))
+        self.blank_check, self.blank_retries = bool(blank_check), max(0, int(blank_retries))
         self.exit_ip = self.exit_country = None
         self._exits = {}   # host -> (ip, country) read in this launch
         self.exit_checks = self.exit_rejected = self.exit_unknown = 0
         self._close_browser = None
         self.page = None
         self._document_status = None
-        self.pages = self.challenged = self.errors = self.yields = self.launches = self.bytes = 0
+        self.pages = self.challenged = self.blank = self.errors = self.yields = self.launches = self.bytes = 0
         self._closed = False
 
     # --- life cycle ---
 
     def options(self) -> dict:
-        """Camoufox options: headless, humanize, a Windows fingerprint, then the profile and the proxy."""
+        """Launch options of the engine. Camoufox: headless, humanize, a Windows fingerprint, then the profile and the
+        proxy. Invisible: headless, no cursor, no new-tab preload, then the proxy (`locale="en-US"`) and the profile;
+        no `geoip`, `os` or `humanize` (invisible-playwright humanizes by default)."""
+        if self.engine == "invisible":
+            options = {"headless": True, "show_cursor": False, "preload_newtab": False}
+            if self.proxy_url:
+                options.update(proxy=proxy_lib.playwright_proxy(self.proxy_url), locale=PROXY_LOCALE)
+            if self.user_data_dir is not None:
+                options["profile_dir"] = str(self.user_data_dir)
+            options.update(self.launch_options)
+            return options
         options = {"headless": True, "humanize": True, "os": "windows"}
         if self.user_data_dir is not None:
             options.update(persistent_context=True, user_data_dir=str(self.user_data_dir))
@@ -366,7 +450,9 @@ class BrowserSession:
     def _launch(self) -> None:
         if self.min_mem_mb:
             free = mem_available_mb(self._meminfo)
-            if free is not None and free < self.min_mem_mb:
+            if free is None:  # an unchecked launch risks the OOM killer
+                raise LowMemory(f"memory unreadable: cannot check the {self.min_mem_mb} MB needed")
+            if free < self.min_mem_mb:
                 raise LowMemory(f"low memory: {free:.0f} MB available, {self.min_mem_mb} MB needed")
         if self.user_data_dir is not None:
             self.user_data_dir.mkdir(parents=True, exist_ok=True)
@@ -379,6 +465,9 @@ class BrowserSession:
         self.page.on("response", self._note_document)
         if self.count_bytes:
             self.page.on("requestfinished", self._count)
+            if self.engine == "invisible" and not self._bytes_warned:
+                self._bytes_warned = True
+                log.warning("engine 'invisible' gives no request sizes: bytes stays 0")
 
     def _read_exit(self, origin: str) -> tuple[str | None, str | None]:
         """(ip, country) of this browser's exit to `origin`, from that host's own trace; each None when unreadable.
@@ -530,18 +619,50 @@ class BrowserSession:
                 self.page.wait_for_timeout(500)
 
     def is_challenged(self) -> bool:
-        """The page is a Cloudflare challenge: by title, or by the challenge script whatever the language."""
+        """The page is a challenge (Cloudflare or DDoS-Guard): by title, or by its challenge script whatever the
+        language."""
         title = (self._settled(self.page.title) or "").strip().lower()
         if title.startswith(CHALLENGE_TITLES):
             return True
         html = self._settled(self.page.content)
         return any(marker in html for marker in CHALLENGE_MARKERS)
 
+    def _is_blank(self) -> bool:
+        """No title and no visible body text: the read came before the page's own load. A titleless text page (an IP
+        echo, `text/plain`) has text, so it is not blank."""
+        if not self.blank_check or (self._settled(self.page.title) or "").strip():
+            return False
+        return not (self._settled(lambda: self.page.evaluate(BODY_TEXT_JS)) or "").strip()
+
+    def _read_page(self) -> tuple[str, bool]:
+        """(html, blank) of a page found blank: waited for and checked again up to `blank_retries` times."""
+        for _attempt in range(self.blank_retries):
+            try:
+                self.page.wait_for_load_state("load", timeout=NAVIGATION_TIMEOUT_MS)
+            except Exception as exc:   # the next read decides
+                log.debug("load state not reached: %s", exc)
+            self.page.wait_for_timeout(BLANK_WAIT_MS)
+            if not self._is_blank():
+                return self._settled(self.page.content), False
+        return self._settled(self.page.content), True
+
+    def _site_status(self, reply):
+        """The main frame's latest document status, else the navigation's own."""
+        if self._document_status is not None:
+            return self._document_status
+        return reply.status if reply is not None else None
+
+    def _manual_check(self) -> bool:
+        """The challenge page asks for a manual check (DDoS-Guard): the browser will not solve it."""
+        text = (self._settled(lambda: self.page.evaluate(BODY_TEXT_JS)) or "").lower()
+        return any(marker in text for marker in MANUAL_CHECK_MARKERS)
+
     def _wait_out_challenge(self) -> bool:
-        """True when the page is still a challenge after the wait. The challenge solves itself in the browser."""
+        """True when the page is still a challenge after the wait. The challenge solves itself in the browser, except a
+        manual check, which is reported at once (the `challenge_retries` reloads still run)."""
         waited = 0
         while self.is_challenged():
-            if waited >= self.challenge_wait_s:
+            if waited >= self.challenge_wait_s or self._manual_check():
                 return True
             self.page.wait_for_timeout(1000)
             waited += 1
@@ -552,6 +673,8 @@ class BrowserSession:
         `headers`, `url`) plus `challenged` and `site_status`: status 403 while still challenged after the wait and
         the reloads, 404 or 410 as the site answered, else 200 (redirects the browser followed are not exposed).
         `site_status` is the main frame's latest document status: a cleared challenge's page, not its 403.
+        `blank` is True (and `status_code` 502) for a document with no title and no visible body text that stayed so
+        after `blank_retries` re-reads: not the page, and not a pass. A 404 or 410 is never blank.
         With `exit_countries` set, may raise `ExitNotAllowed` (no page loaded; the session holds the lock, no browser)."""
         if params:
             url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
@@ -570,18 +693,28 @@ class BrowserSession:
             if self.settle_s and not blocked:
                 self.page.wait_for_timeout(int(self.settle_s * 1000))
             html = self._settled(self.page.content)
+            site_status = self._site_status(reply)
+            blank = False
+            if not blocked and site_status not in GONE_CODES and self._is_blank():
+                html, blank = self._read_page()
+                if not blank and self.is_challenged():   # the re-read reached a challenge, not the page
+                    blocked = self._wait_out_challenge()
+                    html = self._settled(self.page.content)
+                site_status = self._site_status(reply)   # the re-read may be a later document's
+                blank = blank and site_status not in GONE_CODES
             final_url = self.page.url
         except Exception:
             self.errors += 1
             raise
-        site_status = self._document_status if self._document_status is not None else (
-            reply.status if reply is not None else None)
-        status = 403 if blocked else (site_status if site_status in GONE_CODES else 200)
+        status = 403 if blocked else (site_status if site_status in GONE_CODES else BLANK_STATUS if blank else 200)
         self.challenged += blocked
+        self.blank += blank
+        if blank:
+            log.info("blank document from %s (%d characters, no title): not a page", urlsplit(url).hostname, len(html))
         return SimpleNamespace(status_code=status, text=html, content=html.encode(), headers={}, url=final_url,
-                               challenged=blocked, site_status=site_status)
+                               challenged=blocked, blank=blank, site_status=site_status)
 
     def counts(self) -> dict:
-        return {"pages": self.pages, "challenged": self.challenged, "errors": self.errors, "yields": self.yields,
-                "launches": self.launches, "bytes": self.bytes, "exit_checks": self.exit_checks,
+        return {"pages": self.pages, "challenged": self.challenged, "blank": self.blank, "errors": self.errors,
+                "yields": self.yields, "launches": self.launches, "bytes": self.bytes, "exit_checks": self.exit_checks,
                 "exit_rejected": self.exit_rejected, "exit_unknown": self.exit_unknown}

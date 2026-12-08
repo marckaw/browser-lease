@@ -1,12 +1,12 @@
 [project]
 name = "browser-lease"
 dynamic = ["version"]
-description = "One headless Camoufox per host, shared between processes by priority, with an escalation ladder for refused pages."
+description = "One headless browser per host (Camoufox or invisible-playwright), shared between processes by priority, with an escalation ladder for refused pages and a FlareSolverr-style solver server."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [{name = "Marc Kawecki"}]
-keywords = ["camoufox", "playwright", "browser", "lock", "scraping", "proxy"]
+keywords = ["camoufox", "invisible-playwright", "playwright", "browser", "lock", "scraping", "proxy"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -21,9 +21,15 @@ Homepage = "https://github.com/marckaw/browser-lease"
 Repository = "https://github.com/marckaw/browser-lease"
 Changelog = "https://github.com/marckaw/browser-lease/blob/main/CHANGELOG.md"
 
+[project.scripts]
+browser-lease-solver = "browser_lease.solver:main"
+
 [project.optional-dependencies]
 camoufox = ["camoufox[geoip]"]
 requests = ["requests"]
+# Exact pin: a beta, single-maintainer package that downloads its engine and pings on launch. Upgrade by hand
+# after a live check.
+invisible = ["invisible-playwright==0.62.0"]
 
 [dependency-groups]
 dev = ["pytest", "ruff"]

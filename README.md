@@ -1,6 +1,7 @@
 # browser-lease
 
-One headless [Camoufox](https://camoufox.com) browser per host, shared between processes by priority.
+One headless browser per host ([Camoufox](https://camoufox.com) or invisible-playwright), shared between processes by
+priority.
 
 Several scripts, services or scheduled jobs on one machine often need a real browser, and a browser costs memory
 (about 1.7 GB open). `browser-lease` makes them take turns. Each client asks for the host's one browser, and a
@@ -17,6 +18,7 @@ Requires Python 3.12 or newer on Linux or macOS (the lock uses `flock`). The cor
 ```
 pip install browser-lease                 # lock, session logic, ladder, proxy helpers
 pip install "browser-lease[camoufox]"     # to launch Camoufox (adds camoufox[geoip])
+pip install "browser-lease[invisible]"    # to launch invisible-playwright (engine="invisible"; exact pin)
 pip install "browser-lease[requests]"     # if you use requests_proxies() with requests
 ```
 
@@ -43,22 +45,39 @@ with BrowserSession("nightly-crawl", priority=1, wait_timeout_s=600, min_mem_mb=
 - Locks are kernel `flock` locks. A killed process's locks vanish with it.
 - `holder.json` in the lock directory names the current holder, for people reading the host. Nothing trusts it.
 - `get()` returns a `requests`-like reply: `status_code` (403 while still challenged, 404 or 410 as the site
-  answered, else 200), `text`, `content`, `url`, `headers`, plus `challenged` and `site_status` (the page's own
-  document status, not a challenge's 403).
+  answered, 502 for a blank document, else 200), `text`, `content`, `url`, `headers`, plus `challenged`, `blank` and
+  `site_status` (the page's own document status, not a challenge's 403).
 - Code that drives `browser.page` itself must call `browser.checkpoint()` before each page.
 - Playwright's sync objects belong to the thread that made them: open, use and close a session in one thread.
 
 Failures: `BrowserBusy` (the lock was not free within `wait_timeout_s`), `LowMemory` (less than `min_mem_mb`
-available, checked after the lock is held), `ExitNotAllowed` (see below), and Camoufox's own launch errors. A failed
-`open()` or `checkpoint()` releases the lock; after `ExitNotAllowed` or a failed `restart()` the caller closes the
-session.
+available, or MemAvailable unreadable; checked after the lock is held), `ExitNotAllowed` (see below), and Camoufox's
+own launch errors. A failed `open()` or `checkpoint()` releases the lock; after `ExitNotAllowed` or a failed
+`restart()` the caller closes the session.
 
 ## Session features
 
-- **Challenge waiting.** When a page is a Cloudflare challenge (by title, or by the challenge script in any language)
-  the session waits up to `challenge_wait_s` for the browser to solve it, reloads up to `challenge_retries` times, and
-  reports 403 if it is still a challenge. A cleared challenge's page keeps its own status in `site_status`. The
+- **Challenge waiting.** When a page is a challenge (Cloudflare, by title or by the challenge script in any language;
+  or DDoS-Guard, by title) the session waits up to `challenge_wait_s` for the browser to solve it, reloads up to `challenge_retries` times, and
+  reports 403 if it is still a challenge. A DDoS-Guard page that asks for a manual check ("could not verify your
+  browser automatically") never clears by itself, so it is reported at once, after the reloads. A cleared challenge's page keeps its own status in `site_status`. The
   profile (`user_data_dir`) keeps cookies such as `cf_clearance` between runs.
+- **Blank documents.** A document with no title and no visible body text is a read before the page's own load. The
+  session waits for the load and reads again, up to `blank_retries` (3) times a second apart; if it is still blank,
+  `get()` returns `blank=True` and `status_code` 502, never 200. A re-read that reaches a challenge waits it out like
+  any challenge, and the reply takes the later document's status. A 404 or 410 is not checked. A titleless page with
+  text (a `text/plain` reply, an IP echo) is not blank; nor is a thin page with a little text: check its text in
+  `classify`. `blank_check=False` turns the check off.
+- **Engines.** `engine="camoufox"` (default) or `engine="invisible"` ([invisible-playwright](https://pypi.org/project/invisible-playwright/);
+  `pip install "browser-lease[invisible]"`, pinned to one version: a beta, single-maintainer package that downloads its
+  engine on first use and pings a launch counter on GitHub at every launch, which no setting stops; the browser also
+  makes Firefox's usual calls to Mozilla services, telemetry included).
+  It always runs on a profile directory: `user_data_dir` if set, else a temporary one removed on close. A persistent
+  profile also fixes the fingerprint seed across runs (the package stores it in the profile). On Linux its headless
+  mode needs Xvfb (`apt install xvfb`); its engine cache is `~/.cache/invisible-playwright` (about 825 MB on disk).
+  It needs a sticky proxy exit (a rotating proxy raises `ProxyEgressDrifted`, which counts as an error), so the proxy
+  rung stays Camoufox. Its driver gives no request sizes: with `count_bytes=True`, `bytes` stays 0 and one warning is
+  logged. `holder.json` names the engine. `launcher=` overrides either engine's launcher.
 - **Browser defaults.** Camoufox starts headless, with `humanize` cursor movement and a Windows fingerprint. Override
   any Camoufox option with `launch_options={...}`.
 - **Optional proxy.** Pass `proxy_url=` and the browser also gets `geoip=True` (time zone and locale of the exit) and
@@ -136,6 +155,8 @@ def make_session(proxy_url, exit_countries):    # proxy_url is None on the home 
 def classify(reply, title, text):               # one of: passed, blocked, not_found, thin, error
     if reply.challenged:
         return "blocked"
+    if reply.blank:
+        return "thin"
     if reply.site_status in (404, 410):
         return "not_found"
     return "passed" if len(text) > 500 else "thin"
@@ -172,12 +193,15 @@ tries="browser_tries")` takes other table names.
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
+| `engine` | `"camoufox"` | `"camoufox"` or `"invisible"`; anything else raises `ValueError` |
 | `priority` | 0 | the client's rank |
 | `proxy_url` | None | full proxy URL; adds `geoip=True` and `locale="en-US"` |
 | `user_data_dir` | None | persistent profile directory; None for a fresh profile each launch |
-| `launch_options` | None | Camoufox options, merged over `headless=True, humanize=True, os="windows"` |
+| `launch_options` | None | engine options, merged over the defaults (Camoufox: `headless=True, humanize=True, os="windows"`; invisible: `headless=True, show_cursor=False, preload_newtab=False`) |
 | `challenge_wait_s` | 30 | seconds to wait for a challenge to clear |
 | `challenge_retries` | 1 | reloads after a challenge that did not clear |
+| `blank_check` | True | re-read a document with no title and no visible text, then report it `blank` |
+| `blank_retries` | 3 | re-reads of a blank document, a second apart |
 | `settle_s` | 0 | seconds to wait after the load of an unblocked page |
 | `wait_timeout_s` | None | seconds `open()` waits for the lock (None: no limit) |
 | `resume_timeout_s` | None | the same after a yield (None: no limit) |
@@ -187,7 +211,7 @@ tries="browser_tries")` takes other table names.
 | `exit_countries` | None | ISO codes the proxy exit may be in; used with `proxy_url` only |
 | `exit_tries` | 3 | launches allowed before `ExitNotAllowed` |
 | `lock` | None | a `HostLock` to use instead of making one (tests) |
-| `launcher` | `launch_camoufox` | `launcher(options)` returning `(close, page)` (tests, other browsers) |
+| `launcher` | the engine's (`launch_camoufox`, `launch_invisible`) | `launcher(options)` returning `(close, page)` (tests, other browsers) |
 | `meminfo` | `/proc/meminfo` | where MemAvailable is read |
 
 `Policy(rewalk_days=30, streak=5, guard_days=30, guard_min_tries=10, guard_pass_rate=0.2, retry_days=(7, 14, 30),
@@ -209,6 +233,52 @@ function returning one; `refusal()` returns why the rung is not tried now, or No
 | `BROWSER_LEASE_PROXY_DIR` | directory of `proxy_url_<slot>.txt` files |
 | `BROWSER_LEASE_PROXY_URL_<slot>` | proxy URL for slot 1 or 2; beats the file |
 
+## Solver server
+
+`browser-lease-solver` (or `python -m browser_lease.solver`) is a [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr)
+v1 compatible HTTP server for `request.get`. It runs one `BrowserSession` under the host lock, so it shares the
+browser with your other clients by priority. Standard library only; it needs the engine's package installed.
+
+```
+browser-lease-solver --engine invisible --priority 3 --profile ~/solver-profile --allow-domain example.org
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--host` | `127.0.0.1` | bind address |
+| `--port` | `8191` | FlareSolverr's port |
+| `--engine` | `invisible` | `camoufox` or `invisible`; exits with the install hint when its package is missing |
+| `--client` | `solver` | lock client name |
+| `--priority` | `0` | lock rank, 0 to 9 |
+| `--profile` | none | persistent profile directory: keeps clearance cookies, and (invisible) one fixed fingerprint |
+| `--idle-s` | `60` | close the browser, and free the lock, after this long without a request |
+| `--challenge-wait-s` | `45` | per load |
+| `--min-mem-mb` | none | refuse to launch below this MemAvailable |
+| `--allow-domain` | any | repeatable; refuse a host that is not one of these or a subdomain |
+
+API:
+
+- `GET /` answers `{"msg": "FlareSolverr is ready!", "version": ..., "userAgent": ""}`; `GET /health` answers
+  `{"status": "ok"}`.
+- `POST /v1` with JSON `{"cmd": "request.get", "url": ..., "maxTimeout": 60000}`. `maxTimeout` is in milliseconds
+  (default 60000, at most 300000). Optional: `cookies` (a list of `{name, value, domain?, path?}` added before the
+  load) and `returnOnlyCookies` (`solution.response` is then empty). `request.post`, `sessions.*` and a per-request
+  `proxy` are refused; `session` and `session_ttl_minutes` are ignored.
+- Success (HTTP 200): `{"status": "ok", "message": "", "solution": {"url", "status", "headers": {}, "response",
+  "cookies", "userAgent"}, "startTimestamp", "endTimestamp", "version"}`. A page the site answered 404 or 410 is `ok`
+  with that `solution.status`.
+- Failure (HTTP 500): the same envelope with `"status": "error"`, a `message` and no `solution`: `challenge not
+  solved`, `blank document`, `browser busy`, `Timeout`, or the refusal's reason.
+
+One request runs at a time; others wait in a queue and fail with `Timeout` when their `maxTimeout` passes first. The
+log has one line per request: host only, outcome, seconds. Between requests the open browser keeps the lock and
+yields only before its next page, so a higher-ranked client waits up to `--idle-s`. On SIGTERM the request in hand
+finishes and queued ones fail with `solver shutting down`.
+
+**Bind to loopback or a private interface only, never a public one:** the server loads any URL a caller sends, so
+use `--allow-domain`. From a Docker container, bind to the bridge gateway address and allow the container's subnet in
+the host firewall.
+
 ## Responsible use
 
 This library makes a browser work through the access controls some sites put up. Use it only where you have the right
@@ -221,6 +291,7 @@ to.
 - Keep the proxy rung off unless a page cannot be read without it. When you need it, use a provider whose exit
   addresses take part with consent.
 - The ladder's 7-, 14- and 30-day back-off is by design. Do not tune it away to keep hitting a site that refuses you.
+- The solver server is for your own clients on your own host.
 - You are responsible for what you fetch.
 
 ## Development
