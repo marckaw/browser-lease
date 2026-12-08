@@ -40,6 +40,8 @@ class FakeSession:
     """Plays `script`: one (challenged, site_status, title, text) per page load. With a proxy, each load also reads an
     exit: `exits` holds one (ip, country) or an exception per load."""
 
+    engine: str   # declared only: set by `Env.session` where a test needs it, so the default exercises the NULL path
+
     def __init__(self, proxy_url, script, opened, low_memory=None, exits=None):
         self.proxy_url, self.script, self.opened, self.low_memory = proxy_url, script, opened, low_memory
         self.page, self.bytes, self.restarts, self.current = FakePage(self), 0, 0, None
@@ -100,6 +102,7 @@ class Env:
                                 self.stored.get)
         self.refusal, self.opened, self.script, self.factory_args = None, [], [], []
         self.low_memory, self.exits = None, None
+        self.engines = {}   # proxy_url -> engine attribute for that rung's fake session (absent: no attribute)
         self.clock_now = NOW
         self.ahead = ReadAhead()
         self.proxy = ProxyRung(url=PROXY, refusal=lambda: self.refusal, tally=self.tally, slot=1, source="app",
@@ -113,7 +116,10 @@ class Env:
 
     def session(self, proxy_url, countries):
         self.factory_args.append((proxy_url, countries))
-        return FakeSession(proxy_url, self.script, self.opened, self.low_memory, self.exits)
+        fake = FakeSession(proxy_url, self.script, self.opened, self.low_memory, self.exits)
+        if proxy_url in self.engines:
+            fake.engine = self.engines[proxy_url]
+        return fake
 
     def play(self, *pages):
         self.script[:] = list(pages)
@@ -469,6 +475,59 @@ def test_the_store_schema_is_repeatable_and_table_names_are_checked(env):
         SqliteRouteStore(lambda: None, routes="x; DROP TABLE y")
     custom = SqliteRouteStore(lambda: None, routes="r", tries="t")
     assert "CREATE TABLE IF NOT EXISTS r " in custom.schema() and "idx_t_domain" in custom.schema()
+
+
+def test_the_tries_table_has_an_engine_column_checked_against_engines(env):
+    columns = {row[1]: row for row in env.conn.execute("PRAGMA table_info(browser_tries)")}
+    assert "engine" in columns and columns["engine"][3] == 0 and columns["engine"][4] is None   # nullable, no default
+    assert "engine IN ('camoufox', 'invisible')" in env.store.schema()
+    env.conn.executescript(env.store.schema())   # still repeatable
+    insert = "INSERT INTO browser_tries (domain, url, fetch_id, rung, outcome, engine) VALUES ('d', 'u', 'f', 'home', 'passed', ?)"
+    env.conn.execute(insert, ("invisible",))
+    with pytest.raises(sqlite3.IntegrityError):
+        env.conn.execute(insert, ("other",))
+
+
+def engines_written(env):
+    return [row[0] for row in env.conn.execute("SELECT engine FROM browser_tries ORDER BY id")]
+
+
+def test_each_try_records_its_session_engine_and_read_tries_carry_it(env):
+    env.engines = {None: "invisible", PROXY: "camoufox"}
+    read = env.fetch("https://example.org/e/", CHALLENGE, PASS)
+    assert read.passed and read.rung == "proxy"
+    assert engines_written(env) == ["invisible", "camoufox"]
+    assert [t["engine"] for t in read.tries] == ["invisible", "camoufox"]
+
+
+def test_a_session_with_no_engine_or_an_unknown_one_records_null(env):
+    read = env.fetch("https://example.org/n/", PASS)   # FakeSession has no engine attribute
+    assert engines_written(env) == [None] and read.tries[0]["engine"] is None
+    env.engines = {None: "other"}
+    read = env.fetch("https://example.org/o/", PASS)
+    assert engines_written(env) == [None, None] and read.tries[0]["engine"] is None
+
+
+def tries_table_from_2_1_0(env):
+    env.conn.executescript("DROP TABLE browser_tries; " + env.store.schema().replace(
+        ",\n  engine    TEXT CHECK (engine IN ('camoufox', 'invisible'))", ""))
+
+
+def test_a_tries_table_from_2_1_0_keeps_the_page_and_does_not_walk_on(env, caplog):
+    tries_table_from_2_1_0(env)
+    assert "engine" not in {row[1] for row in env.conn.execute("PRAGMA table_info(browser_tries)")}
+    with caplog.at_level("WARNING", logger="browser_lease"):
+        read = env.fetch("https://example.org/old/", PASS, PASS)
+    assert read.passed and read.rung == "home" and env.opened == [None]   # the proxy rung is not tried
+    assert "try not recorded (OperationalError" in read.error and len(read.tries) == 1
+    assert "https://example.org/old/: try not recorded (OperationalError" in caplog.text   # logged: callers may drop it
+
+
+def test_an_unrecorded_try_keeps_its_own_outcome_in_the_error(env):
+    tries_table_from_2_1_0(env)
+    read = env.fetch("https://example.org/gone/", CHALLENGE, CHALLENGE, CHALLENGE, CHALLENGE)
+    assert not read.passed and read.outcome == "blocked" and len(read.tries) == 4
+    assert "proxy try 4: blocked" in read.error and read.error.endswith(")") and "try not recorded" in read.error
 
 
 def test_a_store_with_custom_table_names_works(env):

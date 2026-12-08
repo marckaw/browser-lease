@@ -26,6 +26,7 @@ Storage is the caller's: `RouteStore` is a protocol; `SqliteRouteStore` implemen
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -38,7 +39,9 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from . import proxy as proxy_lib
-from .session import BrowserBusy, ExitNotAllowed, LowMemory
+from .session import ENGINES, BrowserBusy, ExitNotAllowed, LowMemory
+
+log = logging.getLogger("browser_lease")
 
 HOME, PROXY = "home", "proxy"
 RUNGS = (HOME, PROXY)
@@ -76,7 +79,7 @@ class Read:
     outcome: str | None = None   # passed, blocked, not_found, thin, error; None when nothing was tried
     error: str | None = None
     low_memory: bool = False
-    tries: list[dict] = field(default_factory=list)
+    tries: list[dict] = field(default_factory=list)   # one dict per try: rung, outcome, exit, bytes, seconds, engine
     extracted: object = None
     ahead: bool = False          # read by a batch before the caller asked
     change: str | None = None    # what the page changed in the route memory: "passed", "relimited" or None
@@ -113,6 +116,7 @@ class Try:
     seconds: float = 0.0
     detail: str | None = None
     session: str = "rotating"
+    engine: str | None = None
 
 
 @dataclass
@@ -149,7 +153,8 @@ class RouteStore(Protocol):
     def save_relimit(self, domain: str, now: datetime, retry_at: datetime) -> None:
         """Limit the domain until `retry_at` and add one to its retry step."""
 
-    def record_try(self, try_: Try) -> None: ...
+    def record_try(self, try_: Try) -> None:
+        """Record one try. The try carries its engine (`try_.engine`; None when the session named none)."""
 
     def page_outcomes(self, domain: str, limit: int) -> list[str]:
         """The latest pages' outcomes, newest first: "passed" when a try of the page passed, "blocked" when every
@@ -188,6 +193,7 @@ class SqliteRouteStore:
         self._connect, self.routes, self.tries = connect, routes, tries
 
     def schema(self) -> str:
+        engines = ", ".join(f"'{name}'" for name in ENGINES)
         return f"""CREATE TABLE IF NOT EXISTS {self.routes} (
   domain        TEXT PRIMARY KEY,
   rung          TEXT CHECK (rung IN ('home', 'proxy')),
@@ -210,7 +216,8 @@ CREATE TABLE IF NOT EXISTS {self.tries} (
   seconds   REAL,
   detail    TEXT,
   tried_at  TEXT NOT NULL DEFAULT (datetime('now')),
-  exit_country TEXT
+  exit_country TEXT,
+  engine    TEXT CHECK (engine IN ({engines}))
 );
 CREATE INDEX IF NOT EXISTS idx_{self.tries}_domain ON {self.tries}(domain, tried_at);
 """
@@ -261,9 +268,9 @@ CREATE INDEX IF NOT EXISTS idx_{self.tries}_domain ON {self.tries}(domain, tried
         with self._connect() as conn:
             conn.execute(
                 f"INSERT INTO {self.tries} (domain, url, fetch_id, rung, session, outcome, exit_ip, exit_country, "
-                f"bytes, seconds, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"bytes, seconds, detail, engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (try_.domain, try_.url, try_.fetch_id, try_.rung, try_.session, try_.outcome, try_.exit_ip,
-                 try_.exit_country, int(try_.nbytes), round(try_.seconds, 1), try_.detail))
+                 try_.exit_country, int(try_.nbytes), round(try_.seconds, 1), try_.detail, try_.engine))
             conn.commit()
 
     def page_outcomes(self, domain: str, limit: int) -> list[str]:
@@ -360,7 +367,7 @@ class Ladder:
 
     - `store`: a `RouteStore`.
     - `session_factory(proxy_url, exit_countries)`: a `BrowserSession`-like object (a context manager with `get`,
-      `restart`, `page`, `bytes`, `mask`, and optionally `exit_ip` and `exit_country`); `proxy_url` is None on the
+      `restart`, `page`, `bytes`, `mask`, and optionally `exit_ip`, `exit_country` and `engine`); `proxy_url` is None on the
       home rung.
     - `classify(reply, title, text)`: one try's outcome, one of `OUTCOMES`.
     - `document(session)`: (title, text, html) of the loaded page; default reads them from `session.page`.
@@ -524,6 +531,9 @@ class Ladder:
         started, before = self._clock(), session.bytes
         outcome, detail = "error", None
         exit_ip = exit_country = None
+        engine = getattr(session, "engine", None)
+        if engine not in ENGINES:   # a custom session-like object: record no engine rather than fail the CHECK
+            engine = None
         try:
             reply = session.get(read.url)
             title, text, html = self.document(session)
@@ -551,12 +561,20 @@ class Ladder:
         seconds = self._clock() - started
         read.outcome = min((o for o in (read.outcome, outcome) if o), key=OUTCOME_ORDER.index)
         read.tries.append({"rung": rung, "outcome": outcome, "exit_ip": exit_ip, "exit_country": exit_country,
-                           "bytes": nbytes, "seconds": round(seconds, 1), **({"detail": detail} if detail else {})})
-        self.store.record_try(Try(fetch_id=fetch_id, domain=domain, url=read.url, rung=rung, outcome=outcome,
-                                  exit_ip=exit_ip, exit_country=exit_country, nbytes=nbytes, seconds=seconds,
-                                  detail=detail))
+                           "bytes": nbytes, "seconds": round(seconds, 1), "engine": engine,
+                           **({"detail": detail} if detail else {})})
+        unrecorded = None
+        try:
+            self.store.record_try(Try(fetch_id=fetch_id, domain=domain, url=read.url, rung=rung, outcome=outcome,
+                                      exit_ip=exit_ip, exit_country=exit_country, nbytes=nbytes, seconds=seconds,
+                                      detail=detail, engine=engine))
+        except Exception as exc:   # a store failure changes neither the page's outcome nor the walk (no proxy re-load)
+            unrecorded = f"try not recorded ({session.mask(f'{type(exc).__name__}: {exc}')[:300]})"
+            log.warning("%s: %s", read.url, unrecorded)   # a passed read's caller may drop read.error
         if rung == PROXY:
             self._tally(nbytes)
         if outcome != "passed":
             read.error = f"{rung} try {len(read.tries)}: {outcome}" + (f" ({detail})" if detail else "")
+        if unrecorded:
+            read.error = f"{read.error}; {unrecorded}" if read.error else unrecorded
         return outcome

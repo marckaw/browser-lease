@@ -172,11 +172,13 @@ print(read.outcome, read.rung, read.title)               # read.text and read.ht
 ```
 
 `fetch` never raises: failures come back as `read.error`. `read.tries` lists each try (rung, outcome, exit IP and
-country, bytes, seconds); `read.change` is `"passed"`, `"relimited"` or None.
+country, bytes, seconds, engine); `read.change` is `"passed"`, `"relimited"` or None.
 
 Bring your own storage with the `RouteStore` protocol (`route`, `limited_routes`, `save_pass`, `save_tried`,
 `save_relimit`, `record_try`, `page_outcomes`, `pass_rate`). `SqliteRouteStore(connect, routes="browser_routes",
-tries="browser_tries")` takes other table names.
+tries="browser_tries")` takes other table names. Each try records its engine (`camoufox`, `invisible` or NULL); a
+tries table made before 2.2.0 needs `ALTER TABLE browser_tries ADD COLUMN engine TEXT CHECK (engine IN ('camoufox',
+'invisible'));` (use your table name) before `record_try` works.
 
 ## Configuration reference
 

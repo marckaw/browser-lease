@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.2.0 - 2026-12-08
+
+Needs one schema change for `SqliteRouteStore` users.
+
+- Engine per try (schema change): `Try.engine`, filled by the `Ladder` from the session's `engine`; `read.tries` entries carry it. `SqliteRouteStore` writes it to a new `engine` column, so an existing tries table needs, before upgrading: `ALTER TABLE browser_tries ADD COLUMN engine TEXT CHECK (engine IN ('camoufox', 'invisible'));` (use your table name). New tables from `schema()` have it. Older rows stay NULL unless you backfill them. A session that names no engine, or one outside `ENGINES`, records NULL.
+- A failed `record_try` no longer walks the ladder on: the `Ladder` catches any store write failure. The try keeps its outcome, `read.passed` is unchanged, no further rung is tried for it, `read.error` gains `try not recorded (<error>)`, and the `browser_lease` logger warns with the page's URL. Before, the error was read as a browser failure and the next rung re-loaded the page.
+
 ## v2.1.0 - 2026-12-08
 
 Additive, except one launch check.
