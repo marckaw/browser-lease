@@ -65,8 +65,9 @@ PROXY_LOCALE = "en-US"
 NAVIGATION_TIMEOUT_MS = 60_000
 # A read while a cleared challenge reloads the page fails ("the page is navigating"); it is tried again this often.
 NAVIGATING_RETRIES = 5
-# A document with no title and no visible text is a read before the page loaded, not the page (seen: 150 and 187
-# characters of HTML). `get()` waits and reads it again this many times (`BLANK_WAIT_MS` apart), then reports `blank`.
+# A document with no visible body text is a read before the page loaded, not the page, whatever its title (seen: 150
+# and 187 characters of HTML with no title; a 1,035-character titled `<head>` with no `<body>`, Base #19). `get()` waits
+# and reads it again this many times (`BLANK_WAIT_MS` apart), then reports `blank`.
 BLANK_RETRIES = 3
 BLANK_WAIT_MS = 1000
 BLANK_STATUS = 502   # `status_code` of a blank document: never a 200 a client could store as a pass
@@ -364,8 +365,8 @@ class BrowserSession:
     - `min_mem_mb`: refuse to launch (LowMemory) below this MemAvailable; checked after the lock is held.
     - `count_bytes`: add up every response's headers and body (Playwright `request.sizes()`) into `self.bytes`; the
       network cost of a proxied page, for `proxy.UsageTally`.
-    - `blank_check`, `blank_retries`: a page with no title and no visible body text (`blank_check=False` turns the
-      check off) is read again up to `blank_retries` times, a second apart, after the page's load; if it is
+    - `blank_check`, `blank_retries`: a page with no visible body text, whatever its title (`blank_check=False`
+      turns the check off) is read again up to `blank_retries` times, a second apart, after the page's load; if it is
       still blank, `get()` reports `blank=True` with `status_code` 502 (see `get`). Not applied to a 404 or 410.
     - `on_yield(session)`: called after the browser is given up to a higher rank, before waiting.
     - `exit_countries`: ISO codes the proxy exit may be in, e.g. `("US",)`; None: no check.
@@ -628,11 +629,12 @@ class BrowserSession:
         return any(marker in html for marker in CHALLENGE_MARKERS)
 
     def _is_blank(self) -> bool:
-        """No title and no visible body text: the read came before the page's own load. A titleless text page (an IP
-        echo, `text/plain`) has text, so it is not blank."""
-        if not self.blank_check or (self._settled(self.page.title) or "").strip():
+        """No visible body text, whatever the title: the read came before the page's own load (a titled `<head>`
+        still streaming counts). A titleless text page (an IP echo, `text/plain`) has text, so it is not blank; a
+        challenge page with no text is a challenge, not blank, so it is waited out."""
+        if not self.blank_check or (self._settled(lambda: self.page.evaluate(BODY_TEXT_JS)) or "").strip():
             return False
-        return not (self._settled(lambda: self.page.evaluate(BODY_TEXT_JS)) or "").strip()
+        return not self.is_challenged()
 
     def _read_page(self) -> tuple[str, bool]:
         """(html, blank) of a page found blank: waited for and checked again up to `blank_retries` times."""
@@ -710,7 +712,7 @@ class BrowserSession:
         self.challenged += blocked
         self.blank += blank
         if blank:
-            log.info("blank document from %s (%d characters, no title): not a page", urlsplit(url).hostname, len(html))
+            log.info("blank document from %s (%d characters, no body text): not a page", urlsplit(url).hostname, len(html))
         return SimpleNamespace(status_code=status, text=html, content=html.encode(), headers={}, url=final_url,
                                challenged=blocked, blank=blank, site_status=site_status)
 

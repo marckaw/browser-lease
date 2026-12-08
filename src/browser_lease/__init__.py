@@ -31,7 +31,7 @@ from .session import (
     read_holder,
 )
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 
 __all__ = [
     "ENGINES",

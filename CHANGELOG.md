@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.2.1 - 2026-12-08
+
+- Blank documents: the title no longer counts (behavior change). A document with no visible body text is blank whatever its title, so a titled `<head>` with no `<body>` yet is re-read and, if it stays empty, returned with `blank=True` and `status_code` 502 instead of passing. A titled challenge page with no text is still a challenge and is waited out. A page whose only content is images or a canvas, with no text at all, now reads as blank too: set `blank_check=False` for such a site.
+
 ## v2.2.0 - 2026-12-08
 
 Needs one schema change for `SqliteRouteStore` users.

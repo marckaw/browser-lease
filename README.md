@@ -62,7 +62,8 @@ own launch errors. A failed `open()` or `checkpoint()` releases the lock; after 
   reports 403 if it is still a challenge. A DDoS-Guard page that asks for a manual check ("could not verify your
   browser automatically") never clears by itself, so it is reported at once, after the reloads. A cleared challenge's page keeps its own status in `site_status`. The
   profile (`user_data_dir`) keeps cookies such as `cf_clearance` between runs.
-- **Blank documents.** A document with no title and no visible body text is a read before the page's own load. The
+- **Blank documents.** A document with no visible body text, whatever its title, is a read before the page's own load
+  (a titled `<head>` with no `<body>` yet counts). The
   session waits for the load and reads again, up to `blank_retries` (3) times a second apart; if it is still blank,
   `get()` returns `blank=True` and `status_code` 502, never 200. A re-read that reaches a challenge waits it out like
   any challenge, and the reply takes the later document's status. A 404 or 410 is not checked. A titleless page with
@@ -202,7 +203,7 @@ tries table made before 2.2.0 needs `ALTER TABLE browser_tries ADD COLUMN engine
 | `launch_options` | None | engine options, merged over the defaults (Camoufox: `headless=True, humanize=True, os="windows"`; invisible: `headless=True, show_cursor=False, preload_newtab=False`) |
 | `challenge_wait_s` | 30 | seconds to wait for a challenge to clear |
 | `challenge_retries` | 1 | reloads after a challenge that did not clear |
-| `blank_check` | True | re-read a document with no title and no visible text, then report it `blank` |
+| `blank_check` | True | re-read a document with no visible body text, then report it `blank` |
 | `blank_retries` | 3 | re-reads of a blank document, a second apart |
 | `settle_s` | 0 | seconds to wait after the load of an unblocked page |
 | `wait_timeout_s` | None | seconds `open()` waits for the lock (None: no limit) |

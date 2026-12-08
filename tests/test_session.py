@@ -36,12 +36,13 @@ class FakePage:
     reloads the page once its challenge solves). `navigating`: how many reads fail as a navigation in progress."""
 
     def __init__(self, log, statuses=None, challenge=None, navigating=0, exit=None, blank=None, blank_status=None,
-                 plain=None, challenge_page=None):
+                 plain=None, challenge_page=None, blank_title=None):
         self.challenge_page = challenge_page or ("Ci siamo quasi...", "<script>window._cf_chl_opt={}</script>", "")
         self.log, self.statuses, self.challenge, self.navigating = log, statuses or {}, challenge or {}, navigating
         self.blank = blank or {}   # url -> waits (timeouts) before its page appears; until then an empty document
         self.blank_status = blank_status or {}   # url -> the blank document's own status (default: the page's)
         self.plain = plain or {}   # url -> text of a titleless text page (`text/plain`, an IP echo)
+        self.blank_title = blank_title or {}   # url -> the blank document's title (a head that streamed, no body yet)
         self.exit = exit   # host -> its trace text, or (status, text); a host not listed fails to load
         self.body = ""
         self.url, self._html, self._title, self._text, self.handlers = "about:blank", "", "", "", {}
@@ -77,7 +78,8 @@ class FakePage:
 
     def _render(self):
         if self.blank.get(self.url):
-            self._title, self._html = "", "<html><head><script>var x = 1;</script></head><body>\n </body></html>"
+            self._title = self.blank_title.get(self.url, "")
+            self._html = "<html><head><script>var x = 1;</script></head><body>\n </body></html>"
             self._text = "\n "
             return
         if self.url in self.plain:
@@ -306,7 +308,8 @@ class SessionTests(unittest.TestCase):
         self.dir = Path(self.temp.name)
 
     def session(self, app, log, **kwargs):
-        page_args = {k: kwargs.pop(k) for k in ("statuses", "challenge", "navigating", "exits", "blank", "blank_status", "plain") if k in kwargs}
+        page_keys = ("statuses", "challenge", "navigating", "exits", "blank", "blank_status", "plain", "blank_title")
+        page_args = {k: kwargs.pop(k) for k in page_keys if k in kwargs}
         lock = sb.HostLock(app, priority=RANKS.get(app, 0), directory=self.dir, poll_s=FAST)
         session = sb.BrowserSession(app, lock=lock, launcher=fake_launcher(log, **page_args), **kwargs)
         self.addCleanup(session.close)
@@ -444,6 +447,17 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len([e for e in log if e[0] == "wait"]), sb.BLANK_RETRIES)   # waited, then gave up
         self.assertEqual(session.counts()["blank"], 1)
         self.assertEqual(session.get("https://b/").status_code, 200)   # the next page is read afresh
+
+    def test_titled_blank_document_is_still_blank(self):
+        log = []
+        session = self.session("mid", log, blank={"https://a/": 99}, blank_title={"https://a/": "Listing | Site"})
+        reply = session.get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank, reply.challenged), (sb.BLANK_STATUS, True, False))
+        self.assertEqual(len([e for e in log if e[0] == "wait"]), sb.BLANK_RETRIES)
+
+    def test_titled_blank_document_that_loads_on_a_re_read_is_the_page(self):
+        reply = self.session("mid", [], blank={"https://a/": 1}, blank_title={"https://a/": "Listing"}).get("https://a/")
+        self.assertEqual((reply.status_code, reply.blank, reply.text), (200, False, "<p>https://a/</p>"))
 
     def test_blank_check_off(self):
         log = []
