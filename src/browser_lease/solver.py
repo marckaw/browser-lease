@@ -179,6 +179,11 @@ def host_allowed(host: str, allowed: tuple[str, ...]) -> bool:
     return not allowed or any(host == d or host.endswith("." + d) for d in allowed)
 
 
+def _printable(text: str) -> str:
+    """`text` with control characters escaped, so a client's bytes cannot drive the terminal reading the log."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "browser-lease-solver"
 
@@ -207,9 +212,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"status": "error", "message": "not found"})
             return
         start_ms = int(time.time() * 1000)
+        self._host = None
         try:
             job = self._parse(start_ms)
         except ValueError as exc:
+            log.warning("refused host=%s reason=%s", _printable(self._host or "-"), _printable(str(exc)[:200]))
             self._send(500, envelope("error", str(exc), start_ms))
             return
         self.server.solver.submit(job)
@@ -232,13 +239,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("not an object")
         except ValueError as exc:
             raise ValueError("request body must be a JSON object") from exc
+        url = request.get("url")
+        try:
+            parts = urlsplit(url) if isinstance(url, str) else None
+        except ValueError:     # a malformed IPv6 host: refused below, after cmd and proxy
+            parts = None
+        self._host = parts.hostname if parts else None   # for the refusal log line; never the query string
         cmd = request.get("cmd")
         if cmd != "request.get":
             raise ValueError(f"cmd {cmd!r} not supported (request.get only)")
-        if request.get("proxy") is not None:
+        proxy = request.get("proxy")   # Prowlarr sends {} on every request: empty or no url means no proxy
+        if proxy and not (isinstance(proxy, dict) and not proxy.get("url")):
             raise ValueError("per-request proxies are not supported")
-        url = request.get("url")
-        parts = urlsplit(url) if isinstance(url, str) else None
         if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("url must be an http or https URL")
         if not host_allowed(parts.hostname, self.server.allow_domains):

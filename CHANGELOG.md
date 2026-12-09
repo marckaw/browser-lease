@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.2.2 - 2026-12-08
+
+- Solver: an empty `proxy` is no proxy. `POST /v1` treats an empty `proxy` (`{}`, `""`, `[]`, `false`) or an object with no `url` as no proxy, as FlareSolverr does with `{}`. Prowlarr sends `"proxy": {}` with every request, which 2.2.1 refused with a 500. A proxy that names a `url` is still refused.
+- Solver: refusals are logged. Each refused request logs a warning `refused host=<host> reason=<reason>` (`-` when the body has no usable URL; never the path or query string; control characters escaped). Before, a refusal answered 500 with no log line.
+
 ## v2.2.1 - 2026-12-08
 
 - Blank documents: the title no longer counts (behavior change). A document with no visible body text is blank whatever its title, so a titled `<head>` with no `<body>` yet is re-read and, if it stays empty, returned with `blank=True` and `status_code` 502 instead of passing. A titled challenge page with no text is still a challenge and is waited out. A page whose only content is images or a canvas, with no text at all, now reads as blank too: set `blank_check=False` for such a site.

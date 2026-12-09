@@ -161,6 +161,9 @@ class RefusalTests(Harness):
             ({"cmd": "request.post", "url": HOST}, "not supported"),
             ({"cmd": "sessions.create"}, "not supported"),
             ({"cmd": "request.get", "url": HOST, "proxy": {"url": "http://x:1"}}, "per-request proxies are not supported"),
+            ({"cmd": "request.get", "url": HOST, "proxy": "http://x:1"}, "per-request proxies are not supported"),
+            ({"cmd": "request.get", "url": "https://[::1/x"}, "http or https"),
+            ({"cmd": "request.post", "url": "https://[::1/x"}, "not supported"),
             ({"cmd": "request.get", "url": "ftp://site-a/x"}, "http or https"),
             ({"cmd": "request.get"}, "http or https"),
             ({"cmd": "request.get", "url": "https://elsewhere/x"}, "not allowed"),
@@ -173,6 +176,26 @@ class RefusalTests(Harness):
             self.assertEqual((code, reply["status"]), (500, "error"), body)
             self.assertIn(text, reply["message"], body)
         self.assertEqual(self.log, [])   # nothing launched
+
+    def test_proxy_without_a_url_is_no_proxy(self):
+        self.start(allow=("site-a",))
+        for proxy in ({}, {"url": ""}, {"url": None}, {"username": "u"}, None, "", [], False):
+            code, reply = self.get(HOST + "/p", proxy=proxy)
+            self.assertEqual((code, reply["status"]), (200, "ok"), proxy)
+
+    def test_refusal_logs_host_and_reason_without_the_query(self):
+        self.start(allow=("site-a",))
+        with self.assertLogs("browser_lease.solver", "WARNING") as logged:
+            self.get(HOST + "/p?token=secret", proxy={"url": "http://user:pw@x:1"})
+            self.get("https://elsewhere/x?token=secret")
+            self.call(body={"cmd": "sessions.create"})
+            self.get("https://a\x1bb/x")
+        self.assertEqual(logged.output, [
+            "WARNING:browser_lease.solver:refused host=site-a reason=per-request proxies are not supported",
+            "WARNING:browser_lease.solver:refused host=elsewhere reason=host elsewhere is not allowed",
+            "WARNING:browser_lease.solver:refused host=- reason=cmd 'sessions.create' not supported (request.get only)",
+            "WARNING:browser_lease.solver:refused host=a\\x1bb reason=host a\\x1bb is not allowed",
+        ])
 
     def test_allowed_domain_and_subdomain_pass(self):
         self.start(allow=("site-a",))

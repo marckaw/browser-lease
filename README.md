@@ -266,7 +266,8 @@ API:
 - `POST /v1` with JSON `{"cmd": "request.get", "url": ..., "maxTimeout": 60000}`. `maxTimeout` is in milliseconds
   (default 60000, at most 300000). Optional: `cookies` (a list of `{name, value, domain?, path?}` added before the
   load) and `returnOnlyCookies` (`solution.response` is then empty). `request.post`, `sessions.*` and a per-request
-  `proxy` are refused; `session` and `session_ttl_minutes` are ignored.
+  `proxy` naming a `url` are refused (an empty `proxy` or one without `url` is no proxy); `session` and
+  `session_ttl_minutes` are ignored. Each refusal logs a warning with the host and the reason.
 - Success (HTTP 200): `{"status": "ok", "message": "", "solution": {"url", "status", "headers": {}, "response",
   "cookies", "userAgent"}, "startTimestamp", "endTimestamp", "version"}`. A page the site answered 404 or 410 is `ok`
   with that `solution.status`.
