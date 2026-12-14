@@ -1,4 +1,4 @@
-"""One headless browser per host (Camoufox or invisible-playwright), shared by every client on it in order of priority.
+"""One browser per host (Camoufox, invisible-playwright or SeleniumBase), shared by every client on it in order of priority.
 
 **The host lock.** One browser is open per host at a time (about 1.7 GB while open). Every client runs as the same
 user, so the lock lives in that user's `~/.local/state/browser-lease/` (override: argument `directory`, or env
@@ -28,18 +28,34 @@ non-Cloudflare host; a network error) is `unknown` and its page loads (fail open
 `locale="en-US"`: Camoufox's `geoip=True` otherwise draws the browser language at random from the exit country's
 speakers, which is why some challenges come in other languages.
 
-**Engines.** `engine="camoufox"` (default) or `engine="invisible"` (invisible-playwright, `pip install
-browser-lease[invisible]`). The invisible engine needs a sticky proxy exit (or none) and gives no request sizes.
+**Engines.** `engine="camoufox"` (default), `engine="invisible"` (invisible-playwright, `pip install
+browser-lease[invisible]`) or `engine="seleniumbase"`. The invisible engine needs a sticky proxy exit (or none) and gives
+no request sizes.
+
+The `seleniumbase` engine (`pip install browser-lease[seleniumbase]`) runs SeleniumBase's Pure CDP Mode: it launches
+Playwright's own Chromium (a Chrome for Testing build; `playwright install chromium`; the client's Playwright version
+picks it) headed on its own `Xvfb` display (apt install xvfb), sandbox off, and Playwright is attached over CDP, so
+`session.page` is a Playwright page.
+`get()` navigates with Playwright, as the other engines, and on a Cloudflare challenge ("Just a moment") calls
+SeleniumBase's `solve_captcha()` after `SOLVE_AFTER_S` seconds. Not SeleniumBase's own `goto`: while it runs, Playwright's
+route handlers cannot, so with a context-wide `route` every request stays paused and the load times out (live check
+12-13: 60 s, nothing routed; `page.goto` 0.2 s). `solve_captcha()` works with such a route. A proxy runs through a local relay on `127.0.0.1` (`proxy.Relay`) that
+adds the credentials, so none reaches a command line or a file; `bytes` is then the relay's count both ways (what the
+proxy can bill), not response sizes. The launch briefly sets `sys.argv`, `DISPLAY` and `TMPDIR` process-wide (one thread
+per session, as always), so no caller flag reaches SeleniumBase and Chrome's scratch folders land in the launch folder.
 
 Playwright's sync objects belong to the thread that made them: open, use and close a session in one thread.
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import logging
 import os
 import shutil
+import signal
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -47,12 +63,13 @@ from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
 
 from . import proxy as proxy_lib
+from .chrome import Xvfb
 
 log = logging.getLogger("browser_lease")
 
 DIR_ENV = "BROWSER_LEASE_DIR"
 DEFAULT_DIR = Path.home() / ".local" / "state" / "browser-lease"
-ENGINES = ("camoufox", "invisible")
+ENGINES = ("camoufox", "invisible", "seleniumbase")
 CHALLENGE_TITLES = ("just a moment", "attention required", "ddos-guard")   # Cloudflare; DDoS-Guard (any case)
 # Challenge scripts, whatever the page's language: Cloudflare's; DDoS-Guard's (its interstitial loads them from this path,
 # a cleared page does not: live capture, Base #17 "2.1 live checks")
@@ -74,6 +91,13 @@ BLANK_STATUS = 502   # `status_code` of a blank document: never a 200 a client c
 # The body's visible text. Not `inner_text("body")`: that waits for a body a document may never get.
 BODY_TEXT_JS = "() => document.body ? document.body.innerText : ''"
 POLL_S = 0.5
+# `seleniumbase` engine: a challenge may clear by itself, so the solver runs only after this many seconds (the live checks
+# counted a challenge at 4 s), at most `SOLVES` times per wait. A page is read after its `load` event, up to `READY_WAIT_S`.
+SOLVE_AFTER_S = 4
+SOLVES = 2
+READY_WAIT_S = 30
+SB_LANG = "en-US"
+CHROME_KILL_WAIT_S = 5.0
 # Ranks run from 0 (yields to everyone, raises no flag) to MAX_RANK.
 MAX_RANK = 9
 
@@ -330,6 +354,178 @@ def launch_invisible(options: dict):
     return close, page
 
 
+class _SeleniumDriver:
+    """What `get()` needs of a SeleniumBase launch: its solver and the relay's byte count. Navigation stays with
+    Playwright (see the module's "Engines")."""
+
+    def __init__(self, sb, relay):
+        self._sb, self._relay = sb, relay
+
+    def solve(self) -> None:
+        self._sb.solve_captcha()
+
+    def take_bytes(self) -> int:
+        return self._relay.take_bytes() if self._relay is not None else 0
+
+
+@contextlib.contextmanager
+def _launch_environment(display: str, tmpdir: str):
+    """For the call only: no caller flag in `sys.argv` (SeleniumBase reads its options from it), `DISPLAY` at the launch's
+    display, `TMPDIR` at the launch folder (Chrome's scratch folders land there). Restored afterwards, also on an error."""
+    argv, saved = sys.argv, {name: os.environ.get(name) for name in ("DISPLAY", "TMPDIR")}
+    sys.argv = [argv[0] if argv else ""]
+    os.environ["DISPLAY"], os.environ["TMPDIR"] = display, tmpdir
+    try:
+        yield
+    finally:
+        sys.argv = argv
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _proc_table() -> dict[int, tuple[int, int, str]]:
+    """pid -> (parent pid, start time in ticks, command line) of every process in /proc."""
+    table = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            rest = stat.rpartition(")")[2].split()
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            table[int(entry.name)] = (int(rest[1]), int(rest[19]), cmdline)
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def _chrome_tree(profile: str, roots=()) -> dict[int, int]:
+    """pid -> start time of the Chrome started on `profile` (by its `--user-data-dir` argument, plus `roots`) and every
+    descendant of it, read from /proc. The start time keeps a reused pid from being taken for the same process."""
+    table = _proc_table()
+    marker = f"--user-data-dir={profile}"
+    found = {pid for pid, (_ppid, _start, cmd) in table.items() if marker in cmd and pid != os.getpid()}
+    found |= {pid for pid in roots if pid in table}
+    grew = True
+    while grew:
+        children = {pid for pid, (ppid, _start, _cmd) in table.items() if ppid in found and pid != os.getpid()}
+        grew = not children <= found
+        found |= children
+    return {pid: table[pid][1] for pid in found}
+
+
+def _process_alive(pid: int, start: int) -> bool:
+    try:
+        rest = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        return rest[0] != "Z" and int(rest[19]) == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _kill_survivors(tree: dict[int, int], wait_s: float = CHROME_KILL_WAIT_S) -> None:
+    """SIGKILL any process of `tree` still alive `wait_s` after the browser was told to stop."""
+    deadline = time.monotonic() + wait_s
+    alive = dict(tree)
+    while alive:
+        alive = {pid: start for pid, start in alive.items() if _process_alive(pid, start)}
+        if not alive or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    for pid in alive:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _playwright_chromium(sync_playwright) -> str:
+    """The client's Playwright Chromium binary (`chromium.executable_path`), from a Playwright stopped before return.
+    `RuntimeError` naming `playwright install chromium` when the file is missing."""
+    with sync_playwright() as playwright:
+        binary = playwright.chromium.executable_path
+    if not os.path.isfile(binary):
+        raise RuntimeError(f"Playwright's Chromium not found at {binary}: run playwright install chromium")
+    return binary
+
+
+def launch_seleniumbase(options: dict):
+    """Start the `seleniumbase` engine; returns (close, page, driver). `options` (from `BrowserSession.options()`):
+    `binary_location` (a Chrome binary; default Playwright's Chromium, `chromium.executable_path`), `proxy_url` (raw; a relay on 127.0.0.1 adds its credentials), `user_data_dir`, then any
+    other `sb_cdp.Chrome` keyword (`lang`, `sandbox`, `tzone`, `agent`, `browser_args` ...).
+
+    One launch folder (`TMPDIR` for Chrome; holds the profile unless `user_data_dir` is set), one `Xvfb` display, an
+    optional relay. A short-lived Playwright names its Chromium (a sync Playwright running while SeleniumBase starts
+    breaks SeleniumBase's event loop, live check 12-13); SeleniumBase launches that Chrome headed on the display; then
+    Playwright is attached over CDP and its first page returned. Every keyword SeleniumBase would otherwise read from `sys.argv` is passed explicitly, and
+    `sys.argv` is blanked for the call. `close()` runs every step even when one fails; any failure while starting closes
+    what has started, then re-raises (a half-started sync Playwright poisons its thread)."""
+    try:
+        from playwright.sync_api import sync_playwright
+        from seleniumbase import sb_cdp
+    except ImportError as exc:
+        raise RuntimeError("engine 'seleniumbase' needs: pip install browser-lease[seleniumbase]") from exc
+    options = dict(options)
+    proxy_url = options.pop("proxy_url", None)
+    user_data_dir = options.pop("user_data_dir", None)
+    binary = options.pop("binary_location", None)
+    folder = tempfile.mkdtemp(prefix="browser-lease-sb-")
+    profile = str(user_data_dir) if user_data_dir else os.path.join(folder, "profile")
+    started = SimpleNamespace(xvfb=None, relay=None, sb=None, playwright=None, browser=None, closed=False)
+
+    def mask(text) -> str:
+        return proxy_lib.mask(text, [proxy_url] if proxy_url else None)
+
+    def step(label, call) -> None:
+        try:
+            call()
+        except Exception as exc:
+            log.warning("seleniumbase close, %s: %s", label, mask(f"{type(exc).__name__}: {exc}"))
+
+    def close() -> None:
+        if started.closed:
+            return
+        started.closed = True
+        tree = {}
+        step("process list", lambda: tree.update(_chrome_tree(profile, [getattr(getattr(started.sb, "driver", None),
+                                                                              "_process_pid", 0) or 0])))
+        if started.browser is not None:
+            step("playwright disconnect", started.browser.close)
+        if started.playwright is not None:
+            step("playwright stop", started.playwright.stop)
+        if started.sb is not None:
+            step("chrome stop", started.sb.driver.stop)
+        step("chrome kill", lambda: _kill_survivors(tree))
+        if started.xvfb is not None:
+            step("xvfb", started.xvfb.close)
+        if started.relay is not None:
+            step("relay", started.relay.close)
+        step("launch folder", lambda: shutil.rmtree(folder, ignore_errors=True))
+
+    try:
+        if binary is None:
+            binary = _playwright_chromium(sync_playwright)
+        started.xvfb = Xvfb()
+        kwargs = {"binary_location": str(binary), "user_data_dir": profile, "headed": True, "xvfb": False,
+                  "sandbox": False, "lang": SB_LANG, "proxy": None}
+        if proxy_url:
+            started.relay = proxy_lib.Relay(proxy_url)
+            kwargs["proxy"] = f"127.0.0.1:{started.relay.start()}"
+        kwargs.update(options)
+        with _launch_environment(started.xvfb.display, folder):
+            started.sb = sb_cdp.Chrome(**kwargs)
+        started.playwright = sync_playwright().start()
+        started.browser = started.playwright.chromium.connect_over_cdp(started.sb.get_endpoint_url())
+        try:
+            page = started.browser.contexts[0].pages[0]
+        except IndexError:
+            raise RuntimeError("seleniumbase: the attached Chrome has no page") from None
+    except BaseException:
+        close()
+        raise
+    return close, page, _SeleniumDriver(started.sb, started.relay)
+
+
 def launch_camoufox(options: dict):
     """Start Camoufox with `options`; returns (close, page). Closes the browser itself when the page cannot be made:
     a sync Playwright left running poisons its thread (every later launch fails until the process restarts)."""
@@ -352,10 +548,12 @@ def launch_camoufox(options: dict):
 
 
 class BrowserSession:
-    """A headless browser (Camoufox or invisible-playwright) under the host lock. Use as a context manager, or `open()` then `close()`.
+    """A browser (Camoufox, invisible-playwright or SeleniumBase) under the host lock. Use as a context manager, or `open()` then `close()`.
 
-    - `engine`: `"camoufox"` (default) or `"invisible"` (invisible-playwright; needs a sticky proxy exit; no request
-      sizes, so `bytes` stays 0). Anything else raises ValueError. `launcher` overrides the engine's launcher.
+    - `engine`: `"camoufox"` (default), `"invisible"` (invisible-playwright; needs a sticky proxy exit; no request
+      sizes, so `bytes` stays 0) or `"seleniumbase"` (see the module's "Engines"; needs Xvfb and Playwright's Chromium: a
+      proxied launch counts `bytes` from its relay). Anything else raises ValueError. `launcher` overrides the engine's
+      launcher; it returns `(close, page)` or `(close, page, driver)`, a driver being what `launch_seleniumbase` returns.
     - `client`: who asks (a name for `holder.json` and the log). `priority`: its rank, 0 to `MAX_RANK`.
     - `proxy_url`: optional full proxy URL; the browser then also gets `geoip=True` (locale and time zone of the exit).
       `restart()` opens a new browser (a new exit IP for a rotating proxy) without giving up the lock.
@@ -364,7 +562,8 @@ class BrowserSession:
       yield (default no limit: the holder waits for the higher ranks and resumes).
     - `min_mem_mb`: refuse to launch (LowMemory) below this MemAvailable; checked after the lock is held.
     - `count_bytes`: add up every response's headers and body (Playwright `request.sizes()`) into `self.bytes`; the
-      network cost of a proxied page, for `proxy.UsageTally`.
+      network cost of a proxied page, for `proxy.UsageTally`. Engine `seleniumbase` with a proxy: the relay's count of
+      every byte to and from the proxy instead (the most it can bill).
     - `blank_check`, `blank_retries`: a page with no visible body text, whatever its title (`blank_check=False`
       turns the check off) is read again up to `blank_retries` times, a second apart, after the page's load; if it is
       still blank, `get()` reports `blank=True` with `status_code` 502 (see `get`). Not applied to a 404 or 410.
@@ -398,7 +597,9 @@ class BrowserSession:
         self.lock = lock or HostLock(client, priority=priority)
         self.lock.engine = engine
         self.priority = self.lock.priority
-        self._launcher = launcher or (launch_invisible if engine == "invisible" else launch_camoufox)
+        self._launcher = launcher or {"invisible": launch_invisible, "seleniumbase": launch_seleniumbase,
+                                      "camoufox": launch_camoufox}[engine]
+        self._driver = None
         self._meminfo = meminfo
         self._bytes_warned = False
         self.exit_countries = tuple(c.upper() for c in exit_countries) if exit_countries else None
@@ -418,7 +619,17 @@ class BrowserSession:
     def options(self) -> dict:
         """Launch options of the engine. Camoufox: headless, humanize, a Windows fingerprint, then the profile and the
         proxy. Invisible: headless, no cursor, no new-tab preload, then the proxy (`locale="en-US"`) and the profile;
-        no `geoip`, `os` or `humanize` (invisible-playwright humanizes by default)."""
+        no `geoip`, `os` or `humanize` (invisible-playwright humanizes by default). SeleniumBase: `proxy_url` (raw, for
+        the relay) and `user_data_dir` when set; `launch_options` wins (`binary_location` there replaces Playwright's
+        Chromium)."""
+        if self.engine == "seleniumbase":
+            options = {}
+            if self.proxy_url:
+                options["proxy_url"] = self.proxy_url
+            if self.user_data_dir is not None:
+                options["user_data_dir"] = str(self.user_data_dir)
+            options.update(self.launch_options)
+            return options
         if self.engine == "invisible":
             options = {"headless": True, "show_cursor": False, "preload_newtab": False}
             if self.proxy_url:
@@ -460,15 +671,28 @@ class BrowserSession:
         self._start()
 
     def _start(self) -> None:
-        self._close_browser, self.page = self._launcher(self.options())
+        launched = self._launcher(self.options())
+        self._close_browser, self.page = launched[0], launched[1]
+        self._driver = launched[2] if len(launched) > 2 else None
         self.launches += 1
         self._exits, self.exit_ip, self.exit_country = {}, None, None   # a new launch has new exits
         self.page.on("response", self._note_document)
-        if self.count_bytes:
+        if self.count_bytes and not self._relay_counts():
             self.page.on("requestfinished", self._count)
             if self.engine == "invisible" and not self._bytes_warned:
                 self._bytes_warned = True
                 log.warning("engine 'invisible' gives no request sizes: bytes stays 0")
+
+    def _relay_counts(self) -> bool:
+        """The bytes come from the launch's relay (a proxied driver launch), not from request sizes."""
+        return self._driver is not None and bool(self.proxy_url) and self.count_bytes
+
+    def _take_driver_bytes(self) -> None:
+        if self._relay_counts():
+            try:
+                self.bytes += int(self._driver.take_bytes())
+            except Exception as exc:
+                log.debug("relay bytes not read: %s", self.mask(f"{type(exc).__name__}: {exc}"))
 
     def _read_exit(self, origin: str) -> tuple[str | None, str | None]:
         """(ip, country) of this browser's exit to `origin`, from that host's own trace; each None when unreadable.
@@ -512,6 +736,7 @@ class BrowserSession:
                 self.exit_ip, self.exit_country = self._exits[host]
                 return
             self.exit_ip, self.exit_country = reading = self._read_exit(origin)
+            self._take_driver_bytes()
             self._exits[host] = reading
             self.exit_checks += 1
             if self.exit_country is None:
@@ -543,7 +768,8 @@ class BrowserSession:
             log.debug("request size not read: %s", exc)
 
     def _shut(self) -> None:
-        close, self._close_browser, self.page = self._close_browser, None, None
+        self._take_driver_bytes()
+        close, self._close_browser, self.page, self._driver = self._close_browser, None, None, None
         if close is not None:
             try:
                 close()
@@ -659,16 +885,56 @@ class BrowserSession:
         text = (self._settled(lambda: self.page.evaluate(BODY_TEXT_JS)) or "").lower()
         return any(marker in text for marker in MANUAL_CHECK_MARKERS)
 
-    def _wait_out_challenge(self) -> bool:
-        """True when the page is still a challenge after the wait. The challenge solves itself in the browser, except a
-        manual check, which is reported at once (the `challenge_retries` reloads still run)."""
+    def _poll_challenge(self, seconds: int) -> bool:
+        """True when the page is still a challenge after up to `seconds` of waiting, or at once for a manual check."""
         waited = 0
         while self.is_challenged():
-            if waited >= self.challenge_wait_s or self._manual_check():
+            if waited >= seconds or self._manual_check():
                 return True
             self.page.wait_for_timeout(1000)
             waited += 1
         return False
+
+    def _wait_out_challenge(self) -> bool:
+        """True when the page is still a challenge after the wait. The challenge solves itself in the browser, except a
+        manual check, which is reported at once (the `challenge_retries` reloads still run).
+
+        With a driver (engine `seleniumbase`): after `SOLVE_AFTER_S` seconds a Cloudflare challenge ("Just a moment")
+        gets `driver.solve()`, then `challenge_wait_s` to clear; still a challenge, it is solved once more (`SOLVES` in
+        all) and waited on again. Any other challenge is only waited on, as without a driver."""
+        if self._driver is None or self.challenge_wait_s <= 0:
+            return self._poll_challenge(self.challenge_wait_s)
+        first = min(SOLVE_AFTER_S, self.challenge_wait_s)
+        if not self._poll_challenge(first):
+            return False
+        if self._manual_check():
+            return True
+        title = (self._settled(self.page.title) or "").strip().lower()
+        if not title.startswith("just a moment"):
+            return self._poll_challenge(self.challenge_wait_s - first)
+        for _solve in range(SOLVES):
+            self._solve()
+            if not self._poll_challenge(self.challenge_wait_s):
+                return False
+        return True
+
+    def _solve(self) -> None:
+        """One `driver.solve()`; a solver that raises counts as a solve and the wait goes on."""
+        log.info("challenge solve for %s", urlsplit(self.page.url).hostname)
+        try:
+            self._driver.solve()
+        except Exception as exc:
+            log.warning("challenge solve failed: %s", self.mask(f"{type(exc).__name__}: {exc}"))
+
+    def _wait_ready(self) -> None:
+        """With a driver: wait up to `READY_WAIT_S` for the document to finish loading (`readyState` complete: its `load`
+        event), then read anyway (live check: a page read at `domcontentloaded` was often still empty)."""
+        if self._driver is None:
+            return
+        try:
+            self.page.wait_for_load_state("load", timeout=READY_WAIT_S * 1000)
+        except Exception as exc:   # read what is there
+            log.debug("load state not reached: %s", exc)
 
     def get(self, url: str, params=None, **_):
         """Load a page after `checkpoint()`. Returns a `requests`-like object (`status_code`, `text`, `content`,
@@ -692,6 +958,7 @@ class BrowserSession:
                 blocked = self._wait_out_challenge()
                 if not blocked:
                     break
+            self._wait_ready()
             if self.settle_s and not blocked:
                 self.page.wait_for_timeout(int(self.settle_s * 1000))
             html = self._settled(self.page.content)
@@ -708,6 +975,8 @@ class BrowserSession:
         except Exception:
             self.errors += 1
             raise
+        finally:
+            self._take_driver_bytes()
         status = 403 if blocked else (site_status if site_status in GONE_CODES else BLANK_STATUS if blank else 200)
         self.challenged += blocked
         self.blank += blank

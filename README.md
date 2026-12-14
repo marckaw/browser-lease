@@ -1,7 +1,7 @@
 # browser-lease
 
-One headless browser per host ([Camoufox](https://camoufox.com) or invisible-playwright), shared between processes by
-priority.
+One browser per host ([Camoufox](https://camoufox.com), invisible-playwright or [SeleniumBase](https://seleniumbase.io)),
+shared between processes by priority.
 
 Several scripts, services or scheduled jobs on one machine often need a real browser, and a browser costs memory
 (about 1.7 GB open). `browser-lease` makes them take turns. Each client asks for the host's one browser, and a
@@ -19,10 +19,12 @@ Requires Python 3.12 or newer on Linux or macOS (the lock uses `flock`). The cor
 pip install browser-lease                 # lock, session logic, ladder, proxy helpers
 pip install "browser-lease[camoufox]"     # to launch Camoufox (adds camoufox[geoip])
 pip install "browser-lease[invisible]"    # to launch invisible-playwright (engine="invisible"; exact pin)
+pip install "browser-lease[seleniumbase]" # to launch SeleniumBase (engine="seleniumbase"; exact pin; needs Xvfb)
 pip install "browser-lease[requests]"     # if you use requests_proxies() with requests
 ```
 
-Camoufox downloads its browser on first use: run `python -m camoufox fetch` once.
+Camoufox downloads its browser on first use: run `python -m camoufox fetch` once. The `seleniumbase` engine needs `Xvfb`
+(`apt install xvfb`) and Playwright's Chromium: run `playwright install chromium` once per Playwright version (see Engines).
 
 ## Host lock and priority sharing
 
@@ -78,7 +80,31 @@ own launch errors. A failed `open()` or `checkpoint()` releases the lock; after 
   mode needs Xvfb (`apt install xvfb`); its engine cache is `~/.cache/invisible-playwright` (about 825 MB on disk).
   It needs a sticky proxy exit (a rotating proxy raises `ProxyEgressDrifted`, which counts as an error), so the proxy
   rung stays Camoufox. Its driver gives no request sizes: with `count_bytes=True`, `bytes` stays 0 and one warning is
-  logged. `holder.json` names the engine. `launcher=` overrides either engine's launcher.
+  logged. `holder.json` names the engine. `launcher=` overrides an engine's launcher.
+- **Engine `seleniumbase`** (`engine="seleniumbase"`; `pip install "browser-lease[seleniumbase]"`, pinned to one
+  SeleniumBase version, tested with it). SeleniumBase's Pure CDP Mode launches Playwright's own Chromium (a Chrome for
+  Testing build), headed on its own `Xvfb` display, sandbox off, and Playwright is attached over CDP, so
+  `session.page` is an ordinary Playwright page. `get()` navigates with Playwright; on a Cloudflare challenge ("Just a
+  moment") it calls SeleniumBase's `solve_captcha()` after 4 s, at most twice per wait. Not SeleniumBase's own `goto`:
+  under a context-wide `page.context.route(...)` it stalls until its 60 s timeout (Playwright's route handlers cannot run
+  while it holds the thread). `solve_captcha()` works with such a route.
+  - *Which engine:* Camoufox is the default and the light one; `invisible` needs a sticky exit; `seleniumbase` passed
+    21 of 21 pages from a home IP where invisible-playwright passed 15 (Base #22), and clears an interactive Cloudflare
+    challenge, at a higher cost in memory.
+  - *Memory* (7 pages, 3 rounds, the VM): Pss median 928 MB, max 1,024 MB; MemAvailable drop median 646 MB, max 715 MB.
+  - *Chrome:* the client's Playwright names it (`chromium.executable_path`; `playwright install chromium` downloads it),
+    so one Chrome serves Playwright's own reads and this engine, and a Playwright upgrade moves both.
+    `launch_options={"binary_location": ...}` names another Chrome binary.
+  - *Display:* each launch starts `Xvfb :<n>` (from `:99`, env `BROWSER_LEASE_DISPLAY_BASE`) and stops it on close.
+  - *Proxy:* Chromium takes no credentials on its command line, so a proxied launch runs through a relay on `127.0.0.1`
+    (`browser_lease.proxy.Relay`) that adds them; nothing holds them on disk or in a command line. Any local process can
+    use the relay's open port while the browser runs. `bytes` is the relay's count of every byte to and from the
+    proxy (what it can bill), not response sizes; one upstream connection per browser connection.
+  - *Process-wide settings:* the launch briefly sets `sys.argv`, `DISPLAY` and `TMPDIR` (restored after), so no caller flag
+    reaches SeleniumBase and Chrome's scratch folders land in the launch folder. Keep one thread per session.
+  - *Leftovers:* `solve_captcha()` creates `./downloaded_files/pyautogui.lock` (empty) in the working directory. A
+    process killed before `close()` (SIGKILL, or SIGTERM without a handler) leaves its launch folder
+    `$TMPDIR/browser-lease-sb-*` (about 27 MB, profile and Chrome's scratch).
 - **Browser defaults.** Camoufox starts headless, with `humanize` cursor movement and a Windows fingerprint. Override
   any Camoufox option with `launch_options={...}`.
 - **Optional proxy.** Pass `proxy_url=` and the browser also gets `geoip=True` (time zone and locale of the exit) and
@@ -177,9 +203,10 @@ country, bytes, seconds, engine); `read.change` is `"passed"`, `"relimited"` or 
 
 Bring your own storage with the `RouteStore` protocol (`route`, `limited_routes`, `save_pass`, `save_tried`,
 `save_relimit`, `record_try`, `page_outcomes`, `pass_rate`). `SqliteRouteStore(connect, routes="browser_routes",
-tries="browser_tries")` takes other table names. Each try records its engine (`camoufox`, `invisible` or NULL); a
+tries="browser_tries")` takes other table names. Each try records its engine (`camoufox`, `invisible`, `seleniumbase` or NULL); a
 tries table made before 2.2.0 needs `ALTER TABLE browser_tries ADD COLUMN engine TEXT CHECK (engine IN ('camoufox',
-'invisible'));` (use your table name) before `record_try` works.
+'invisible', 'seleniumbase'));` (use your table name) before `record_try` works. A table made before 2.3.0 rejects
+`'seleniumbase'`: rebuild it (CHANGELOG 2.3.0).
 
 ## Configuration reference
 
@@ -196,11 +223,11 @@ tries table made before 2.2.0 needs `ALTER TABLE browser_tries ADD COLUMN engine
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `"camoufox"` | `"camoufox"` or `"invisible"`; anything else raises `ValueError` |
+| `engine` | `"camoufox"` | `"camoufox"`, `"invisible"` or `"seleniumbase"`; anything else raises `ValueError` |
 | `priority` | 0 | the client's rank |
 | `proxy_url` | None | full proxy URL; adds `geoip=True` and `locale="en-US"` |
 | `user_data_dir` | None | persistent profile directory; None for a fresh profile each launch |
-| `launch_options` | None | engine options, merged over the defaults (Camoufox: `headless=True, humanize=True, os="windows"`; invisible: `headless=True, show_cursor=False, preload_newtab=False`) |
+| `launch_options` | None | engine options, merged over the defaults (Camoufox: `headless=True, humanize=True, os="windows"`; invisible: `headless=True, show_cursor=False, preload_newtab=False`; seleniumbase: `binary_location`, plus `proxy_url` and `user_data_dir` when set; any other key goes to `sb_cdp.Chrome`, e.g. `lang`, `sandbox`, `tzone`) |
 | `challenge_wait_s` | 30 | seconds to wait for a challenge to clear |
 | `challenge_retries` | 1 | reloads after a challenge that did not clear |
 | `blank_check` | True | re-read a document with no visible body text, then report it `blank` |
@@ -214,7 +241,7 @@ tries table made before 2.2.0 needs `ALTER TABLE browser_tries ADD COLUMN engine
 | `exit_countries` | None | ISO codes the proxy exit may be in; used with `proxy_url` only |
 | `exit_tries` | 3 | launches allowed before `ExitNotAllowed` |
 | `lock` | None | a `HostLock` to use instead of making one (tests) |
-| `launcher` | the engine's (`launch_camoufox`, `launch_invisible`) | `launcher(options)` returning `(close, page)` (tests, other browsers) |
+| `launcher` | the engine's (`launch_camoufox`, `launch_invisible`, `launch_seleniumbase`) | `launcher(options)` returning `(close, page)` or `(close, page, driver)` (tests, other browsers); a two-value launcher gets no challenge solving and no relay byte count, whatever the engine |
 | `meminfo` | `/proc/meminfo` | where MemAvailable is read |
 
 `Policy(rewalk_days=30, streak=5, guard_days=30, guard_min_tries=10, guard_pass_rate=0.2, retry_days=(7, 14, 30),
@@ -250,7 +277,7 @@ browser-lease-solver --engine invisible --priority 3 --profile ~/solver-profile 
 | --- | --- | --- |
 | `--host` | `127.0.0.1` | bind address |
 | `--port` | `8191` | FlareSolverr's port |
-| `--engine` | `invisible` | `camoufox` or `invisible`; exits with the install hint when its package is missing |
+| `--engine` | `invisible` | `camoufox`, `invisible` or `seleniumbase`; exits with the install hint when its package is missing |
 | `--client` | `solver` | lock client name |
 | `--priority` | `0` | lock rank, 0 to 9 |
 | `--profile` | none | persistent profile directory: keeps clearance cookies, and (invisible) one fixed fingerprint |

@@ -59,7 +59,7 @@ class EngineOptionsTests(unittest.TestCase):
             sb.BrowserSession("t", engine="chrome")
 
     def test_engines_constant(self):
-        self.assertEqual(sb.ENGINES, ("camoufox", "invisible"))
+        self.assertEqual(sb.ENGINES, ("camoufox", "invisible", "seleniumbase"))
 
     def test_camoufox_options_unchanged(self):
         self.assertEqual(self.make().options(), {"headless": True, "humanize": True, "os": "windows"})

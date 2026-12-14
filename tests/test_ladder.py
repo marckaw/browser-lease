@@ -480,10 +480,11 @@ def test_the_store_schema_is_repeatable_and_table_names_are_checked(env):
 def test_the_tries_table_has_an_engine_column_checked_against_engines(env):
     columns = {row[1]: row for row in env.conn.execute("PRAGMA table_info(browser_tries)")}
     assert "engine" in columns and columns["engine"][3] == 0 and columns["engine"][4] is None   # nullable, no default
-    assert "engine IN ('camoufox', 'invisible')" in env.store.schema()
+    assert "engine IN ('camoufox', 'invisible', 'seleniumbase')" in env.store.schema()
     env.conn.executescript(env.store.schema())   # still repeatable
     insert = "INSERT INTO browser_tries (domain, url, fetch_id, rung, outcome, engine) VALUES ('d', 'u', 'f', 'home', 'passed', ?)"
     env.conn.execute(insert, ("invisible",))
+    env.conn.execute(insert, ("seleniumbase",))
     with pytest.raises(sqlite3.IntegrityError):
         env.conn.execute(insert, ("other",))
 
@@ -510,7 +511,7 @@ def test_a_session_with_no_engine_or_an_unknown_one_records_null(env):
 
 def tries_table_from_2_1_0(env):
     env.conn.executescript("DROP TABLE browser_tries; " + env.store.schema().replace(
-        ",\n  engine    TEXT CHECK (engine IN ('camoufox', 'invisible'))", ""))
+        ",\n  engine    TEXT CHECK (engine IN ('camoufox', 'invisible', 'seleniumbase'))", ""))
 
 
 def test_a_tries_table_from_2_1_0_keeps_the_page_and_does_not_walk_on(env, caplog):

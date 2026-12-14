@@ -39,8 +39,10 @@ RESERVE_S = 30    # kept back from the time left when the session's lock waits a
 FLOOR_S = 5
 HANDLER_SLACK_S = 5
 MAX_BODY = 1_000_000
-ENGINE_MODULES = {"camoufox": "camoufox.sync_api", "invisible": "invisible_playwright.sync_api"}
-ENGINE_EXTRAS = {"camoufox": "pip install browser-lease[camoufox]", "invisible": "pip install browser-lease[invisible]"}
+ENGINE_MODULES = {"camoufox": "camoufox.sync_api", "invisible": "invisible_playwright.sync_api",
+                  "seleniumbase": "seleniumbase"}
+ENGINE_EXTRAS = {"camoufox": "pip install browser-lease[camoufox]", "invisible": "pip install browser-lease[invisible]",
+                 "seleniumbase": "pip install browser-lease[seleniumbase]"}
 
 
 class Job:

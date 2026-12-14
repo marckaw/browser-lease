@@ -296,6 +296,13 @@ class MainTests(unittest.TestCase):
             solver.check_engine("invisible")
         self.assertIn("pip install browser-lease[invisible]", str(caught.exception))
 
+    def test_seleniumbase_is_a_choice_and_gives_its_install_hint(self):
+        args = solver.build_parser().parse_args(["--engine", "seleniumbase"])
+        self.assertEqual(args.engine, "seleniumbase")
+        with unittest.mock.patch.dict("sys.modules", {"seleniumbase": None}), self.assertRaises(SystemExit) as caught:
+            solver.check_engine("seleniumbase")
+        self.assertIn("pip install browser-lease[seleniumbase]", str(caught.exception))
+
     def test_host_allowed(self):
         self.assertTrue(solver.host_allowed("Www.Site-A.", ("site-a",)))
         self.assertTrue(solver.host_allowed("anything", ()))

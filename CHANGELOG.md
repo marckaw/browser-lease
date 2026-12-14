@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.3.0 - 2026-12-13
+
+- **Engine `seleniumbase`** (SeleniumBase Pure CDP Mode, Playwright attached over CDP; `pip install
+  "browser-lease[seleniumbase]"`). Launches Playwright's Chromium (`playwright install chromium`) headed on its own Xvfb
+  display, sandbox off, and solves a Cloudflare challenge ("Just a moment") with `solve_captcha()`, at most twice per
+  wait. `BrowserSession.get` navigates with Playwright and waits for the `load` event (up to 30 s) before reading.
+- **Proxy relay** (`proxy.Relay`): a proxied `seleniumbase` launch chains through a relay on `127.0.0.1` that adds the
+  credentials, so none reaches a command line or a file; `bytes` is the relay's count both ways.
+- **Launchers**: a launcher may return `(close, page, driver)`. A two-value launcher gets no solving and no relay byte
+  count under any engine.
+- **Tries table**: the engine CHECK gains `'seleniumbase'`. SQLite cannot alter a CHECK, so rebuild an existing table:
+  create the new one from `SqliteRouteStore.schema()` under a new name, copy the rows, drop the old table, rename the
+  new one and recreate its indexes, in one transaction.
+
 ## v2.2.2 - 2026-12-08
 
 - Solver: an empty `proxy` is no proxy. `POST /v1` treats an empty `proxy` (`{}`, `""`, `[]`, `false`) or an object with no `url` as no proxy, as FlareSolverr does with `{}`. Prowlarr sends `"proxy": {}` with every request, which 2.2.1 refused with a 500. A proxy that names a `url` is still refused.
