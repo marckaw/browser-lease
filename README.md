@@ -53,9 +53,9 @@ with BrowserSession("nightly-crawl", priority=1, wait_timeout_s=600, min_mem_mb=
 - Playwright's sync objects belong to the thread that made them: open, use and close a session in one thread.
 
 Failures: `BrowserBusy` (the lock was not free within `wait_timeout_s`), `LowMemory` (less than `min_mem_mb`
-available, or MemAvailable unreadable; checked after the lock is held), `ExitNotAllowed` (see below), and Camoufox's
-own launch errors. A failed `open()` or `checkpoint()` releases the lock; after `ExitNotAllowed` or a failed
-`restart()` the caller closes the session.
+available, or MemAvailable unreadable; checked after the lock is held), `ExitNotAllowed` and `PageDeadline` (see
+below), and Camoufox's own launch errors. A failed `open()` or `checkpoint()` releases the lock; after `ExitNotAllowed`,
+`PageDeadline` or a failed `restart()` the caller closes the session (or calls `get()` again, which launches again).
 
 ## Session features
 
@@ -116,6 +116,28 @@ own launch errors. A failed `open()` or `checkpoint()` releases the lock; after 
   On a rotating proxy the exit differs per destination host, which is why the page's own host is read. A host with no
   trace (not Cloudflare-fronted, or a network error) counts as unknown and its page loads. `session.exit_ip` and
   `session.exit_country` hold the last reading.
+- **Page deadline** (engine `seleniumbase`). No page read can hold the host lock for ever. Each `get()` runs under a
+  wall-clock watchdog; past its limit the browser is killed and shut, `get()` raises `PageDeadline`, and the session
+  keeps the host lock (the next `get()` launches again; `close()` releases it). `counts()["deadlines"]` counts them,
+  `errors` too. Why: a hung CDP call (seen in `solve_captcha()` on a challenge page) waits for an answer that never
+  comes, and every client on the host waits behind it. The limit comes from the session's own waits, sized so that a
+  slow page that would have finished is not cut: what the sum leaves out (the reads' retries while a page navigates,
+  each poll's own read time) is covered by the factor and the margin, not counted. `session.page_limit_s()` reports
+  it (seconds, after `open()`):
+
+  - `nav` = 60 (the navigation timeout); `wait` = `4 + 2 * (30 + challenge_wait_s)` (a challenge wait with its two
+    solves, each allowed 30 s); `ready` = 30; `blank` = `blank_retries * (nav + 1)` when `blank_check`, else 0.
+  - `sum` = `nav + wait + challenge_retries * (nav + wait) + ready + settle_s + blank + wait`.
+  - limit = `ceil(1.25 * sum + 60)`. With `challenge_wait_s=45`, one reload, no settle and 3 blank re-reads: 1,054 s;
+    with `challenge_wait_s=20`, no reload, `settle_s=4`: 667 s.
+
+  Bounded: `get()`, each exit-country trace read (120 s), and any read a client wraps in `with session.deadline(seconds):`
+  (the ladder wraps its `document` and `extract` reads in `deadline(READ_LIMIT_S)`, 60 s; `deadline()` raises
+  `PageDeadline` with `read over <seconds> s: <host>`, and `RuntimeError` when entered inside another). Not bounded:
+  lock waits, launches, `close()`, engines other than `seleniumbase` (or a launcher that returns no driver), and a
+  client's own reads outside `deadline()`. A client sees `PageDeadline` like any error: the ladder records an `error`
+  try (detail `PageDeadline: ...`) and, on the home rung, goes on to the proxy rung. The log names the blocked call:
+  at warning level, the browser thread's stack when the deadline fired. `page_deadline_s=` replaces the limit (tests).
 - **Usage tally.** With `count_bytes=True`, `session.bytes` adds up every response's headers and body: the network
   cost of a proxied page. `UsageTally` keeps a monthly count of requests, bytes and throttled answers per slot, source
   and kind, wherever you store it:
@@ -240,6 +262,7 @@ tries table made before 2.2.0 needs `ALTER TABLE browser_tries ADD COLUMN engine
 | `on_yield` | None | `on_yield(session)` called after the browser is given up, before waiting |
 | `exit_countries` | None | ISO codes the proxy exit may be in; used with `proxy_url` only |
 | `exit_tries` | 3 | launches allowed before `ExitNotAllowed` |
+| `page_deadline_s` | None | replaces `page_limit_s()`, the wall-clock limit of one `get()` (engine `seleniumbase`; tests) |
 | `lock` | None | a `HostLock` to use instead of making one (tests) |
 | `launcher` | the engine's (`launch_camoufox`, `launch_invisible`, `launch_seleniumbase`) | `launcher(options)` returning `(close, page)` or `(close, page, driver)` (tests, other browsers); a two-value launcher gets no challenge solving and no relay byte count, whatever the engine |
 | `meminfo` | `/proc/meminfo` | where MemAvailable is read |
@@ -334,7 +357,9 @@ uv run ruff check .
 ```
 
 Tests use a fake launcher and an in-memory SQLite database; none starts a browser. The `browser` marker is for tests
-that need Camoufox installed.
+that need Camoufox installed. `tests/test_deadline_live.py` hangs a real SeleniumBase Chrome on a local page and checks
+the page deadline; opt in with `BROWSER_LEASE_LIVE=1` (needs `pip install -e ".[seleniumbase]"`, Xvfb and Playwright's
+Chromium; about 1 GB and 3 minutes).
 
 ## License
 

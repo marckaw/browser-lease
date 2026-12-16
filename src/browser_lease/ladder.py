@@ -32,14 +32,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from urllib.parse import urlsplit
 
 from . import proxy as proxy_lib
-from .session import ENGINES, BrowserBusy, ExitNotAllowed, LowMemory
+from .session import ENGINES, BrowserBusy, ExitNotAllowed, LowMemory, PageDeadline
 
 log = logging.getLogger("browser_lease")
 
@@ -51,6 +51,7 @@ KIND = "page"                    # the kind a proxied try is tallied under
 TITLE_CHARS = 80                 # of a blocked or thin page's title, kept in its try's detail
 LOW_MEMORY = "browser unavailable (low memory)"
 AHEAD_TTL_S = 2 * 3600
+READ_LIMIT_S = 60                # wall-clock limit of the reads after `get()` (document, extract), via `session.deadline`
 
 
 @dataclass(frozen=True)
@@ -455,7 +456,9 @@ class Ladder:
     def fetch(self, url: str, *, start: str = HOME, extract: Callable | None = None, retrying: bool | None = None,
               walked: bool = False) -> Read:
         """Read `url` through the ladder from `start`. `extract(session)` also reads something else from the loaded
-        page (kept in `Read.extracted`). `walked`: the caller's own first tries were made too (a full walk: the route's
+        page (kept in `Read.extracted`); on a session with `deadline()` it runs inside the try's `READ_LIMIT_S` (60 s,
+        shared with the document read), so it must be quick and must not call `session.get()` or `session.deadline()`
+        (`RuntimeError`: a deadline is already armed). `walked`: the caller's own first tries were made too (a full walk: the route's
         walk date is renewed). `retrying`: the page is a retry of a re-limited domain (default: the domain is
         re-limited). Never raises."""
         read = Read(url=url)
@@ -536,13 +539,15 @@ class Ladder:
             engine = None
         try:
             reply = session.get(read.url)
-            title, text, html = self.document(session)
-            outcome = self.classify(reply, title, text)
-            read.status = reply.site_status
-            if outcome == "passed":
-                read.title, read.text, read.html, read.rung = title, text, html, rung
-                if extract is not None:
-                    read.extracted = extract(session)
+            deadline = getattr(session, "deadline", None)   # a session-like object may have none
+            with deadline(READ_LIMIT_S) if callable(deadline) else nullcontext():
+                title, text, html = self.document(session)
+                outcome = self.classify(reply, title, text)
+                read.status = reply.site_status
+                if outcome == "passed":
+                    read.title, read.text, read.html, read.rung = title, text, html, rung
+                    if extract is not None:
+                        read.extracted = extract(session)
             detail = f"HTTP {reply.site_status}" if reply.site_status else None
             if outcome in ("blocked", "thin"):
                 # The page's title tells a challenge from a real page misread as one.
@@ -555,6 +560,9 @@ class Ladder:
             raise
         except Exception as exc:   # navigation errors, page crashes
             detail = session.mask(f"{type(exc).__name__}: {exc}")[:300]
+            if isinstance(exc, PageDeadline):   # the browser died, even in `extract` after a pass: an error try
+                outcome = "error"
+                read.title, read.text, read.html, read.rung, read.extracted = "", "", "", None, None
         if rung == PROXY:   # the page host's own exit, read by the session's gate in get() (None: no reading)
             exit_ip, exit_country = getattr(session, "exit_ip", None), getattr(session, "exit_country", None)
         nbytes = session.bytes - before

@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.4.0 - 2026-12-16
+
+- **Page deadline** (engine `seleniumbase`). Each `get()` runs under a wall-clock watchdog, so a hung CDP call (seen in
+  `solve_captcha()`, holding the host lock for up to an hour) no longer holds the host for ever. Past the limit the
+  watchdog cancels SeleniumBase's pending tasks, kills Chrome at once and logs the browser thread's stack at warning
+  level; `get()` shuts the browser and raises the new `PageDeadline`, the session still holding the lock (the next
+  `get()` launches again). The kill spares any process started after the deadline fired, so it never hits a Chrome
+  relaunched on the same `user_data_dir`. The limit comes from the session's own waits (`BrowserSession.page_limit_s()`:
+  navigation, challenge waits with `SOLVE_ALLOWANCE_S` = 30 s per solve, load wait, `settle_s`, blank re-reads; times
+  `DEADLINE_FACTOR` 1.25, plus `DEADLINE_MARGIN_S` 60 s), for example 1,054 s with `challenge_wait_s=45`; no new
+  setting, and `page_deadline_s=` replaces it. Not armed without a driver (other engines, or a launcher returning two
+  values). `counts()` gains `deadlines`.
+- **`BrowserSession.deadline(seconds)`**: a context manager that bounds a client's own reads of `session.page` the same
+  way (`PageDeadline: read over <seconds> s: <host>`). The exit-country trace reads run under it (`EXIT_READ_LIMIT_S`,
+  120 s), and the ladder wraps its `document` and `extract` reads in it (`READ_LIMIT_S`, 60 s); a `PageDeadline` from
+  any of them is an `error` try (even one from `extract` after the page passed: the read keeps no title, text or
+  extract), and a home-rung deadline goes on to the proxy rung.
+- **Logs**: each solve logs `challenge solve for <host> took <s> s`, and the solver's per-request line gains
+  `met_challenge=0|1` (the browser found a challenge page at any point, cleared or not):
+  `solve host=<host> outcome=<...> met_challenge=<0|1> <s>s`. `BrowserSession.met_challenge` holds it for the last `get`.
+
 ## v2.3.0 - 2026-12-13
 
 - **Engine `seleniumbase`** (SeleniumBase Pure CDP Mode, Playwright attached over CDP; `pip install

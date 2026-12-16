@@ -25,6 +25,7 @@ from .session import (
     ExitNotAllowed,
     HostLock,
     LowMemory,
+    PageDeadline,
     launch_camoufox,
     launch_invisible,
     launch_seleniumbase,
@@ -32,7 +33,7 @@ from .session import (
     read_holder,
 )
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 __all__ = [
     "ENGINES",
@@ -47,6 +48,7 @@ __all__ = [
     "HostLock",
     "Ladder",
     "LowMemory",
+    "PageDeadline",
     "Policy",
     "ProxyRung",
     "Read",

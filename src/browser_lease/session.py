@@ -44,20 +44,34 @@ adds the credentials, so none reaches a command line or a file; `bytes` is then 
 proxy can bill), not response sizes. The launch briefly sets `sys.argv`, `DISPLAY` and `TMPDIR` process-wide (one thread
 per session, as always), so no caller flag reaches SeleniumBase and Chrome's scratch folders land in the launch folder.
 
+**Page deadline.** With a driver (the `seleniumbase` engine), no page read can hold the host lock for ever. `get()` runs
+under a wall-clock watchdog whose limit `BrowserSession.page_limit_s()` derives from the session's own waits: navigation
+and its reload retries, the challenge waits with their solves (`SOLVE_ALLOWANCE_S` each), the load wait, `settle_s`, the
+blank re-reads and one more challenge wait, times `DEADLINE_FACTOR`, plus `DEADLINE_MARGIN_S`. When it fires, a thread
+cancels SeleniumBase's pending tasks (a blocked CDP call never answers on its own) and kills Chrome; `get()` then
+shuts the session's browser and raises `PageDeadline`, the session still holding the lock. The exit trace reads run under
+`deadline(EXIT_READ_LIMIT_S)`, and a client that reads `session.page` after `get()` wraps those reads in
+`with session.deadline(seconds):`. Not bounded: lock waits, launches, `close()`, other engines, a client's own reads
+outside `deadline()`.
+
 Playwright's sync objects belong to the thread that made them: open, use and close a session in one thread.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import json
 import logging
+import math
 import os
 import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
@@ -98,6 +112,15 @@ SOLVES = 2
 READY_WAIT_S = 30
 SB_LANG = "en-US"
 CHROME_KILL_WAIT_S = 5.0
+# The page deadline (`seleniumbase` engine; see `BrowserSession.page_limit_s`): one `solve_captcha()` is allowed this long
+# (its own sleeps total about 0.2 s; the rest is element finds with their own timeouts), the sum of every wait a page may
+# take is scaled by `DEADLINE_FACTOR`, then `DEADLINE_MARGIN_S` is added for the retries the sum leaves out.
+SOLVE_ALLOWANCE_S = 30
+DEADLINE_FACTOR = 1.25
+DEADLINE_MARGIN_S = 60
+EXIT_READ_LIMIT_S = 120   # one exit trace read (`_gate`)
+WATCHDOG_JOIN_S = 10      # how long `disarm()` waits for a firing watchdog's browser kill
+ABORT_REPEAT_S = 5        # after a deadline fires, SeleniumBase's tasks are cancelled again this often until the body ends
 # Ranks run from 0 (yields to everyone, raises no flag) to MAX_RANK.
 MAX_RANK = 9
 
@@ -114,6 +137,12 @@ class ExitNotAllowed(Exception):
     """Every launch of the session exited outside `exit_countries` for the page's host (`exit_tries` of them). Raised by
     `get()`. The browser is shut but the session still holds the host lock: the caller closes the session (or calls
     `get()` again, which launches again)."""
+
+
+class PageDeadline(Exception):
+    """A page (`get()`) or a read inside `deadline()` ran past its wall-clock limit. The browser was killed and shut, and
+    the session still holds the host lock (as after `ExitNotAllowed`): the next `get()` launches again, `close()`
+    releases the lock. Counted in `errors` and `deadlines`."""
 
 
 def lock_dir() -> Path:
@@ -264,6 +293,49 @@ class HostLock:
             self._browser, self._flags = None, {}
 
 
+class _Watchdog:
+    """One timer thread for one stretch of work. `arm(limit_s, on_fire, again)` starts a daemon thread that waits
+    `limit_s`, calls `on_fire`, then `again` (when given) every `ABORT_REPEAT_S` until disarmed; `disarm()` stops it and
+    returns True when it fired (after `on_fire` has returned or `WATCHDOG_JOIN_S` passed). One lock decides the race: work
+    that ends as the timer fires is either finished or expired, never both."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._fired = False
+        self._finished = False
+
+    def arm(self, limit_s: float, on_fire, again=None) -> None:
+        def run() -> None:
+            if self._stop.wait(limit_s):
+                return
+            with self._lock:
+                if self._finished:
+                    return
+                self._fired = True
+            try:
+                on_fire()
+            except Exception as exc:   # the browser is gone or going whatever this says
+                log.warning("page deadline: on_fire failed: %s", exc)
+            while again is not None and not self._stop.wait(ABORT_REPEAT_S):
+                try:
+                    again()
+                except Exception as exc:
+                    log.warning("page deadline: repeat failed: %s", exc)
+        self._thread = threading.Thread(target=run, name="browser-lease-watchdog", daemon=True)
+        self._thread.start()
+
+    def disarm(self) -> bool:
+        with self._lock:
+            self._finished = True
+            fired = self._fired
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(WATCHDOG_JOIN_S if fired else None)
+        return fired
+
+
 def read_holder(directory=None) -> dict | None:
     """Who holds the browser now, or None when it is free. Takes nothing."""
     directory = Path(directory) if directory else lock_dir()
@@ -358,11 +430,50 @@ class _SeleniumDriver:
     """What `get()` needs of a SeleniumBase launch: its solver and the relay's byte count. Navigation stays with
     Playwright (see the module's "Engines")."""
 
-    def __init__(self, sb, relay):
-        self._sb, self._relay = sb, relay
+    def __init__(self, sb, relay, profile: str | None = None):
+        self._sb, self._relay, self._profile = sb, relay, profile
 
     def solve(self) -> None:
         self._sb.solve_captcha()
+
+    def abort(self, fired_at: int | None = None) -> None:
+        """Called from the watchdog's thread when a page ran past its deadline. Never raises. Two steps, each guarded:
+        cancel the tasks SeleniumBase's event loop has now (killing Chrome alone leaves a blocked CDP call waiting for an
+        answer that never comes: `Connection.send` awaits with no timeout, and the loop then sleeps in `select`;
+        `call_soon_threadsafe` wakes it, and the cancelled task makes `run_until_complete` raise `CancelledError` in the
+        browser's thread), then SIGKILL the Chrome tree at once (Playwright's calls then fail as the target closes). The
+        tasks are the ones listed now, not "all tasks when the callback runs": an idle loop runs the callback at its next
+        use, and would cancel `close()`'s own `aclose()`. The watchdog repeats `cancel_pending()` until the body ends: a
+        CDP call sent between the listing and the kill is not listed, and its answer never comes.
+
+        `fired_at` (`_boot_ticks()` when the deadline fired): a process started after it is spared. A fire whose work
+        outlasts `WATCHDOG_JOIN_S` lets `get()` shut and relaunch first; on a fixed `user_data_dir` the scan would
+        otherwise find, and kill, the new Chrome."""
+        self.cancel_pending()
+        try:
+            pid = getattr(getattr(self._sb, "driver", None), "_process_pid", 0) or 0
+            tree = _chrome_tree(self._profile, [pid])
+            if fired_at is not None:
+                spared = {p for p, start in tree.items() if start > fired_at}
+                if spared:
+                    log.warning("page deadline: %d process(es) started after the fire spared (a relaunch)", len(spared))
+                tree = {p: start for p, start in tree.items() if p not in spared}
+            _kill_survivors(tree, wait_s=0)
+        except Exception as exc:
+            log.warning("page deadline: chrome not killed: %s", exc)
+
+    def cancel_pending(self) -> None:
+        """Cancel, in the loop's own thread, the tasks SeleniumBase's event loop has now (see `abort()`). Never raises."""
+        try:
+            loop = self._sb.loop
+            tasks = list(asyncio.all_tasks(loop))
+
+            def cancel() -> None:
+                for task in tasks:
+                    task.cancel()
+            loop.call_soon_threadsafe(cancel)
+        except Exception as exc:
+            log.warning("page deadline: event loop not cancelled: %s", exc)
 
     def take_bytes(self) -> int:
         return self._relay.take_bytes() if self._relay is not None else 0
@@ -402,12 +513,13 @@ def _proc_table() -> dict[int, tuple[int, int, str]]:
     return table
 
 
-def _chrome_tree(profile: str, roots=()) -> dict[int, int]:
+def _chrome_tree(profile: str | None, roots=()) -> dict[int, int]:
     """pid -> start time of the Chrome started on `profile` (by its `--user-data-dir` argument, plus `roots`) and every
     descendant of it, read from /proc. The start time keeps a reused pid from being taken for the same process."""
     table = _proc_table()
     marker = f"--user-data-dir={profile}"
-    found = {pid for pid, (_ppid, _start, cmd) in table.items() if marker in cmd and pid != os.getpid()}
+    found = ({pid for pid, (_ppid, _start, cmd) in table.items() if marker in cmd and pid != os.getpid()}
+             if profile else set())
     found |= {pid for pid in roots if pid in table}
     grew = True
     while grew:
@@ -415,6 +527,11 @@ def _chrome_tree(profile: str, roots=()) -> dict[int, int]:
         grew = not children <= found
         found |= children
     return {pid: table[pid][1] for pid in found}
+
+
+def _boot_ticks() -> int:
+    """Now, in the unit of /proc's start times: clock ticks since boot."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
 
 
 def _process_alive(pid: int, start: int) -> bool:
@@ -479,7 +596,7 @@ def launch_seleniumbase(options: dict):
     def step(label, call) -> None:
         try:
             call()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:   # a cancelled task (a page deadline's abort) is a failed step
             log.warning("seleniumbase close, %s: %s", label, mask(f"{type(exc).__name__}: {exc}"))
 
     def close() -> None:
@@ -523,7 +640,7 @@ def launch_seleniumbase(options: dict):
     except BaseException:
         close()
         raise
-    return close, page, _SeleniumDriver(started.sb, started.relay)
+    return close, page, _SeleniumDriver(started.sb, started.relay, profile)
 
 
 def launch_camoufox(options: dict):
@@ -574,6 +691,9 @@ class BrowserSession:
       outside the list shuts the browser and relaunches, up to `exit_tries` launches, then `ExitNotAllowed`. An
       unreadable country passes and counts as unknown. `exit_ip` and `exit_country` hold the last host's reading (None
       before the first `get` of a launch); the reads' bytes are in `bytes` when `count_bytes` is set.
+    - `page_deadline_s`: engine `seleniumbase` only (a launcher returning a driver with `abort()`). None: each `get()`
+      is bounded by `page_limit_s()`; a positive number replaces that limit (tests). Past it the browser is killed and
+      `get()` raises `PageDeadline` (see the module's "Page deadline"). Clients pass nothing.
     """
 
     def __init__(self, client: str, *, priority: int = 0, proxy_url: str | None = None, user_data_dir=None,
@@ -582,7 +702,7 @@ class BrowserSession:
                  min_mem_mb: int | None = None, count_bytes: bool = False, on_yield=None, lock: HostLock | None = None,
                  launcher=None, meminfo: str = "/proc/meminfo", exit_countries: tuple[str, ...] | None = None,
                  exit_tries: int = 3, blank_check: bool = True, blank_retries: int = BLANK_RETRIES,
-                 engine: str = "camoufox"):
+                 engine: str = "camoufox", page_deadline_s: float | None = None):
         if engine not in ENGINES:
             raise ValueError(f"engine must be one of {', '.join(ENGINES)}")
         self.engine = engine
@@ -612,6 +732,12 @@ class BrowserSession:
         self.page = None
         self._document_status = None
         self.pages = self.challenged = self.blank = self.errors = self.yields = self.launches = self.bytes = 0
+        self.met_challenge = False   # the last `get` found a challenge page at any point, cleared or not
+        if page_deadline_s is not None and not page_deadline_s > 0:
+            raise ValueError("page_deadline_s must be a positive number of seconds, or None")
+        self.page_deadline_s = page_deadline_s
+        self._watch = None   # the armed `_Watchdog`, while a page or a `deadline()` body runs
+        self.deadlines = 0
         self._closed = False
 
     # --- life cycle ---
@@ -675,6 +801,8 @@ class BrowserSession:
         self._close_browser, self.page = launched[0], launched[1]
         self._driver = launched[2] if len(launched) > 2 else None
         self.launches += 1
+        if self._can_abort():
+            log.info("%s page deadline %s s", self.client, self.page_limit_s())
         self._exits, self.exit_ip, self.exit_country = {}, None, None   # a new launch has new exits
         self.page.on("response", self._note_document)
         if self.count_bytes and not self._relay_counts():
@@ -735,7 +863,9 @@ class BrowserSession:
             if host in self._exits:
                 self.exit_ip, self.exit_country = self._exits[host]
                 return
-            self.exit_ip, self.exit_country = reading = self._read_exit(origin)
+            with self._armed("read", EXIT_READ_LIMIT_S, host):   # raises PageDeadline; `_read_exit` swallows its own errors
+                reading = self._read_exit(origin)
+            self.exit_ip, self.exit_country = reading
             self._take_driver_bytes()
             self._exits[host] = reading
             self.exit_checks += 1
@@ -889,6 +1019,7 @@ class BrowserSession:
         """True when the page is still a challenge after up to `seconds` of waiting, or at once for a manual check."""
         waited = 0
         while self.is_challenged():
+            self.met_challenge = True
             if waited >= seconds or self._manual_check():
                 return True
             self.page.wait_for_timeout(1000)
@@ -920,11 +1051,12 @@ class BrowserSession:
 
     def _solve(self) -> None:
         """One `driver.solve()`; a solver that raises counts as a solve and the wait goes on."""
-        log.info("challenge solve for %s", urlsplit(self.page.url).hostname)
+        host, started = urlsplit(self.page.url).hostname, time.monotonic()
         try:
             self._driver.solve()
         except Exception as exc:
             log.warning("challenge solve failed: %s", self.mask(f"{type(exc).__name__}: {exc}"))
+        log.info("challenge solve for %s took %.1f s", host, time.monotonic() - started)
 
     def _wait_ready(self) -> None:
         """With a driver: wait up to `READY_WAIT_S` for the document to finish loading (`readyState` complete: its `load`
@@ -936,6 +1068,89 @@ class BrowserSession:
         except Exception as exc:   # read what is there
             log.debug("load state not reached: %s", exc)
 
+    # --- the page deadline ---
+
+    def _can_abort(self) -> bool:
+        return self._driver is not None and callable(getattr(self._driver, "abort", None))
+
+    def page_limit_s(self) -> float:
+        """The wall-clock limit of one `get()`, in seconds (`page_deadline_s` when set). With a driver (the
+        `seleniumbase` engine), over the waits the page may take:
+
+        - `nav` = the navigation timeout; `wait` = `SOLVE_AFTER_S + SOLVES * (SOLVE_ALLOWANCE_S + challenge_wait_s)` (a
+          challenge wait, solves included; without a driver `challenge_wait_s`); `ready` = `READY_WAIT_S`; `blank` =
+          `blank_retries * (nav + BLANK_WAIT_MS)` when `blank_check`, else 0.
+        - sum = `nav + wait + challenge_retries * (nav + wait) + ready + settle_s + blank + wait` (the last `wait`: a
+          re-read that reaches a challenge).
+        - limit = `ceil(DEADLINE_FACTOR * sum + DEADLINE_MARGIN_S)`. The navigating retries are not counted; the margin
+          covers them. Measured on the driver at the call, so ask after `open()`."""
+        if self.page_deadline_s is not None:
+            return self.page_deadline_s
+        nav = NAVIGATION_TIMEOUT_MS / 1000
+        driver = self._driver is not None
+        wait = (SOLVE_AFTER_S + SOLVES * (SOLVE_ALLOWANCE_S + self.challenge_wait_s)) if driver else self.challenge_wait_s
+        ready = READY_WAIT_S if driver else 0
+        blank = self.blank_retries * (nav + BLANK_WAIT_MS / 1000) if self.blank_check else 0
+        total = nav + wait + self.challenge_retries * (nav + wait) + ready + self.settle_s + blank + wait
+        return math.ceil(DEADLINE_FACTOR * total + DEADLINE_MARGIN_S)
+
+    def _expire(self, limit_s: float, host: str, driver, thread_id: int) -> None:
+        """The watchdog thread: say where the browser thread is blocked, then kill the browser (only processes started
+        before now: see `_SeleniumDriver.abort()`)."""
+        fired_at = _boot_ticks()
+        log.warning("page deadline: %s over %g s; killing the browser", host, limit_s)
+        frame = sys._current_frames().get(thread_id)
+        if frame is not None:
+            log.warning("page deadline: the browser thread is at\n%s", self.mask("".join(traceback.format_stack(frame))))
+        driver.abort(fired_at)
+
+    @contextlib.contextmanager
+    def _armed(self, label: str, limit_s: float, host: str | None = None):
+        """The body under the watchdog (`label`: "page" or "read"). A body that ran past `limit_s`, whatever it did (raised
+        an `Exception` or the abort's `CancelledError`, or returned), ends with the browser shut, `errors` and `deadlines`
+        + 1 and `PageDeadline`, from the body's exception if any; a `KeyboardInterrupt` or `SystemExit` is counted the same
+        but passes unchanged. Otherwise exceptions pass unchanged. No driver with
+        `abort()`: the body runs unarmed."""
+        if not self._can_abort():
+            yield
+            return
+        if self._watch is not None:
+            raise RuntimeError("a page deadline is already armed")
+        if host is None:
+            try:
+                host = urlsplit(self.page.url).hostname
+            except Exception:
+                host = None
+        host = host or "?"
+        driver, thread_id = self._driver, threading.get_ident()
+        watch = self._watch = _Watchdog()
+        watch.arm(limit_s, lambda: self._expire(limit_s, host, driver, thread_id), getattr(driver, "cancel_pending", None))
+        failure = None
+        try:
+            yield
+        except BaseException as exc:
+            failure = exc
+        fired = watch.disarm()
+        self._watch = None
+        if not fired:
+            if failure is not None:
+                raise failure
+            return
+        self._shut()
+        self.errors += 1
+        self.deadlines += 1
+        if failure is not None and not isinstance(failure, (Exception, asyncio.CancelledError)):
+            raise failure   # Ctrl-C or SystemExit: the caller is stopping, not reading a page that failed
+        raise PageDeadline(self.mask(f"{label} over {limit_s:g} s: {host}")) from failure
+
+    def deadline(self, seconds: float):
+        """A context manager: `with session.deadline(60): ...` bounds the body's wall-clock time as `get()` is bounded (see
+        the module's "Page deadline"), for a client that reads `session.page` itself after `get()`. Past `seconds` the
+        browser is killed and shut, `errors` and `deadlines` are counted and `PageDeadline` is raised (message `read over
+        <seconds> s: <host>`). `RuntimeError` when a deadline is already armed (a programming error). Without a driver the
+        body runs unarmed."""
+        return self._armed("read", seconds)
+
     def get(self, url: str, params=None, **_):
         """Load a page after `checkpoint()`. Returns a `requests`-like object (`status_code`, `text`, `content`,
         `headers`, `url`) plus `challenged` and `site_status`: status 403 while still challenged after the wait and
@@ -943,35 +1158,42 @@ class BrowserSession:
         `site_status` is the main frame's latest document status: a cleared challenge's page, not its 403.
         `blank` is True (and `status_code` 502) for a document with no title and no visible body text that stayed so
         after `blank_retries` re-reads: not the page, and not a pass. A 404 or 410 is never blank.
-        With `exit_countries` set, may raise `ExitNotAllowed` (no page loaded; the session holds the lock, no browser)."""
+        With `exit_countries` set, may raise `ExitNotAllowed` (no page loaded; the session holds the lock, no browser).
+        With a driver, may raise `PageDeadline` (the page, or an exit trace read, ran past its wall-clock limit:
+        `page_limit_s()`; the browser is killed and shut, the session holds the lock, and the next `get()` launches
+        again)."""
         if params:
             url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
         self.checkpoint()
         self._gate(url)
         self.pages += 1
         self._document_status = None
+        self.met_challenge = False
         try:
-            reply = self.page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
-            blocked = self._wait_out_challenge()
-            for _attempt in range(self.challenge_retries if blocked else 0):
-                self.page.reload(wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+            with self._armed("page", self.page_limit_s(), urlsplit(url).hostname):
+                reply = self.page.goto(url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
                 blocked = self._wait_out_challenge()
-                if not blocked:
-                    break
-            self._wait_ready()
-            if self.settle_s and not blocked:
-                self.page.wait_for_timeout(int(self.settle_s * 1000))
-            html = self._settled(self.page.content)
-            site_status = self._site_status(reply)
-            blank = False
-            if not blocked and site_status not in GONE_CODES and self._is_blank():
-                html, blank = self._read_page()
-                if not blank and self.is_challenged():   # the re-read reached a challenge, not the page
+                for _attempt in range(self.challenge_retries if blocked else 0):
+                    self.page.reload(wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
                     blocked = self._wait_out_challenge()
-                    html = self._settled(self.page.content)
-                site_status = self._site_status(reply)   # the re-read may be a later document's
-                blank = blank and site_status not in GONE_CODES
-            final_url = self.page.url
+                    if not blocked:
+                        break
+                self._wait_ready()
+                if self.settle_s and not blocked:
+                    self.page.wait_for_timeout(int(self.settle_s * 1000))
+                html = self._settled(self.page.content)
+                site_status = self._site_status(reply)
+                blank = False
+                if not blocked and site_status not in GONE_CODES and self._is_blank():
+                    html, blank = self._read_page()
+                    if not blank and self.is_challenged():   # the re-read reached a challenge, not the page
+                        blocked = self._wait_out_challenge()
+                        html = self._settled(self.page.content)
+                    site_status = self._site_status(reply)   # the re-read may be a later document's
+                    blank = blank and site_status not in GONE_CODES
+                final_url = self.page.url
+        except PageDeadline:   # counted by `_armed`
+            raise
         except Exception:
             self.errors += 1
             raise
@@ -988,4 +1210,4 @@ class BrowserSession:
     def counts(self) -> dict:
         return {"pages": self.pages, "challenged": self.challenged, "blank": self.blank, "errors": self.errors,
                 "yields": self.yields, "launches": self.launches, "bytes": self.bytes, "exit_checks": self.exit_checks,
-                "exit_rejected": self.exit_rejected, "exit_unknown": self.exit_unknown}
+                "exit_rejected": self.exit_rejected, "exit_unknown": self.exit_unknown, "deadlines": self.deadlines}

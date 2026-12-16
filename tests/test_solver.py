@@ -183,6 +183,18 @@ class RefusalTests(Harness):
             code, reply = self.get(HOST + "/p", proxy=proxy)
             self.assertEqual((code, reply["status"]), (200, "ok"), proxy)
 
+    def test_the_solve_line_says_whether_the_browser_met_a_challenge(self):
+        """Base #25: `outcome=ok` alone cannot tell a clean page from a cleared challenge."""
+        self.start(challenge={HOST + "/cleared": 1, HOST + "/stuck": 10 ** 6})
+        lines = {}
+        for path in ("clean", "cleared", "stuck"):
+            with self.assertLogs("browser_lease.solver", "INFO") as logged:
+                self.get(HOST + "/" + path)
+            lines[path] = [m for m in logged.output if "solve host=" in m][0]
+        self.assertRegex(lines["clean"], r"solve host=site-a outcome=ok met_challenge=0 [\d.]+s$")
+        self.assertRegex(lines["cleared"], r"solve host=site-a outcome=ok met_challenge=1 [\d.]+s$")
+        self.assertRegex(lines["stuck"], r"solve host=site-a outcome=challenged met_challenge=1 [\d.]+s$")
+
     def test_refusal_logs_host_and_reason_without_the_query(self):
         self.start(allow=("site-a",))
         with self.assertLogs("browser_lease.solver", "WARNING") as logged:

@@ -57,6 +57,7 @@ class Job:
         self.cancelled = False
         self.reply: tuple[int, dict] | None = None
         self.outcome = "error"
+        self.met_challenge = False   # the browser met a challenge page, cleared or not (Base #25)
 
 
 def envelope(status: str, message: str, start_ms: int, solution: dict | None = None) -> dict:
@@ -152,7 +153,10 @@ class Solver:
         session.open()
         if job.cookies:
             session.page.context.add_cookies([_playwright_cookie(c, job.url) for c in job.cookies])
-        reply = session.get(job.url)
+        try:
+            reply = session.get(job.url)
+        finally:
+            job.met_challenge = session.met_challenge
         if reply.challenged:
             self._fail(job, "challenge not solved", "challenged")
             return
@@ -227,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             job.outcome = "timeout"
             job.reply = (500, envelope("error", "Timeout", start_ms))
         code, body = job.reply
-        log.info("solve host=%s outcome=%s %.1fs", urlsplit(job.url).hostname, job.outcome, time.monotonic() - job.started)
+        log.info("solve host=%s outcome=%s met_challenge=%d %.1fs", urlsplit(job.url).hostname, job.outcome,
+                 job.met_challenge, time.monotonic() - job.started)
         self._send(code, body)
 
     def _parse(self, start_ms: int) -> Job:
