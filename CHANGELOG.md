@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.4.1 - 2026-12-16
+
+- Same code as v2.4.0, which was tagged but never reached PyPI: its release workflow failed on a lint finding in a
+  test. That test line is fixed. The changes are listed under v2.4.0.
+
 ## v2.4.0 - 2026-12-16
 
 - **Page deadline** (engine `seleniumbase`). Each `get()` runs under a wall-clock watchdog, so a hung CDP call (seen in

@@ -190,7 +190,7 @@ class RefusalTests(Harness):
         for path in ("clean", "cleared", "stuck"):
             with self.assertLogs("browser_lease.solver", "INFO") as logged:
                 self.get(HOST + "/" + path)
-            lines[path] = [m for m in logged.output if "solve host=" in m][0]
+            lines[path] = next(m for m in logged.output if "solve host=" in m)
         self.assertRegex(lines["clean"], r"solve host=site-a outcome=ok met_challenge=0 [\d.]+s$")
         self.assertRegex(lines["cleared"], r"solve host=site-a outcome=ok met_challenge=1 [\d.]+s$")
         self.assertRegex(lines["stuck"], r"solve host=site-a outcome=challenged met_challenge=1 [\d.]+s$")
